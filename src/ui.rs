@@ -1,16 +1,23 @@
 //! Bố cục và nội dung của đảo. Toạ độ theo đơn vị 96 DPI, gốc là góc trên trái viên thuốc.
-use crate::gpu::{smooth, Font, Painter};
+use crate::gpu::{smooth, Bitmap, Font, Painter};
 use crate::media::Track;
+use crate::strip::{self, Strip};
 use crate::timer::Timer;
 use std::time::Instant;
 
 pub const OPEN_W: f32 = 384.0;
+pub const DROP_W: f32 = 98.0;
+pub const DROP_H: f32 = 41.0;
 const PAD: f32 = 20.0;
 const GAP: f32 = 12.0;
 const HEAD: f32 = 66.0;
 const MUSIC: f32 = 68.0;
 const SLIDER: f32 = 36.0;
 const TIMER: f32 = 34.0;
+/// Khay giữ tạm: ô vuông, chữ bên dưới, và số ô nhìn thấy (chưa tính ô "tất cả").
+const SHELF: f32 = 66.0;
+const TILE: f32 = 48.0;
+const TILES: usize = 5;
 /// Số phút của các nút hẹn giờ nhanh.
 pub const PRESETS: [u64; 4] = [5, 15, 25, 45];
 
@@ -31,25 +38,39 @@ const BRIGHT: &str = "\u{E706}";
 const WATCH: &str = "\u{E916}";
 const CLOSE: &str = "\u{E711}";
 const NOTE: &str = "\u{E8D6}";
+const NOTE_FILE: &str = "\u{E8A5}";
+pub const TRAY: &str = "\u{E7B8}";
+pub const DONE: &str = "\u{E73E}";
+pub const WARN: &str = "\u{E7BA}";
+pub const SEND: &str = "\u{E724}";
 
 #[derive(Clone, Copy, PartialEq, Debug)]
-pub enum Hit { Prev, Play, Next, Mute, Volume, Brightness, Preset(usize), TimerToggle, TimerAdd, TimerStop }
+pub enum Hit { Prev, Play, Next, Mute, Volume, Brightness, Preset(usize), TimerToggle, TimerAdd, TimerStop,
+    /// Ô trên hàng chọn, một mục trên khay, và cả khay.
+    Cell(usize), Item(usize), All }
 
 /// Thứ đang hiện trên viên thuốc thu gọn.
 #[derive(Clone, Copy, PartialEq, Debug)]
-pub enum Compact { Clock, Music, Timer, Volume, Brightness, TimeUp }
+pub enum Compact { Clock, Music, Timer, Volume, Brightness, TimeUp, Note }
 
 impl Compact {
-    pub fn width(self) -> f32 {
+    fn width(self) -> f32 {
         match self {
             Self::Clock => 136.0,
             Self::Music => 244.0,
             Self::Timer => 106.0,
             Self::Volume | Self::Brightness => 214.0,
             Self::TimeUp => 156.0,
+            Self::Note => 0.0,
         }
     }
 }
+
+/// Lời nhắn ngắn trên viên thuốc: biểu tượng, chữ, bề rộng chữ, có phải lỗi không.
+pub struct Say { pub icon: &'static str, pub text: String, pub w: f32, pub bad: bool }
+
+/// Một mục trên khay: tên và ảnh nhỏ (kèm cỡ thật) nếu đã có.
+pub struct Tile { pub name: String, pub pic: Option<(Bitmap, f32, f32)> }
 
 pub struct Model {
     pub time: String,
@@ -63,6 +84,10 @@ pub struct Model {
     pub show_timer: bool,
     /// Nút đang được rê chuột tới, và đang bị nhấn không.
     pub hot: Option<(Hit, bool)>,
+    pub say: Say,
+    pub shelf: Vec<Tile>,
+    /// Đang chọn nơi gửi hoặc người nhận: thay cho bảng thường.
+    pub strip: Option<Strip>,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -77,8 +102,24 @@ impl R {
 impl Model {
     fn sliders_y(&self) -> f32 { HEAD + if self.track.is_some() { MUSIC + GAP } else { 0.0 } }
     fn has_sliders(&self) -> bool { self.volume.is_some() || self.brightness.is_some() }
+    pub fn compact_width(&self, k: Compact) -> f32 {
+        match k {
+            Compact::Note => (self.say.w + 56.0).clamp(120.0, OPEN_W),
+            Compact::Clock if !self.shelf.is_empty() => k.width() + 34.0,
+            _ => k.width(),
+        }
+    }
+
     fn timer_y(&self) -> f32 { self.sliders_y() + if self.has_sliders() { SLIDER + GAP } else { 0.0 } }
-    pub fn open_height(&self) -> f32 { self.timer_y() + if self.show_timer { TIMER } else { -GAP } + PAD }
+    fn shelf_y(&self) -> f32 { self.timer_y() + if self.show_timer { TIMER + GAP } else { 0.0 } }
+    pub fn open_height(&self) -> f32 {
+        if self.strip.is_some() { return strip::HEIGHT; }
+        self.shelf_y() + if self.shelf.is_empty() { -GAP } else { SHELF } + PAD
+    }
+    fn tile(&self, i: usize) -> R {
+        let pitch = (OPEN_W - 2.0 * PAD - TILE) / TILES as f32;
+        R::new(PAD + i as f32 * pitch, self.shelf_y(), TILE, TILE)
+    }
 
     /// Hai thanh trượt chia đôi hàng; chỉ có một thì chiếm cả hàng.
     fn slider(&self, second: bool) -> R {
@@ -89,7 +130,10 @@ impl Model {
     }
 
     pub fn targets(&self) -> Vec<(Hit, R)> {
-        let mut v = Vec::with_capacity(12);
+        if let Some(s) = &self.strip { return (0..s.len()).map(|i| (Hit::Cell(i), R::new(0.0, 0.0, 0.0, 0.0))).collect(); }
+        let mut v = Vec::with_capacity(18);
+        for i in 0..self.shelf.len().min(TILES) { v.push((Hit::Item(i), self.tile(i))); }
+        if self.shelf.len() > 1 { v.push((Hit::All, self.tile(TILES))); }
         if self.track.is_some() {
             let y = HEAD + 10.0;
             for (i, h) in [Hit::Prev, Hit::Play, Hit::Next].into_iter().enumerate() {
@@ -115,6 +159,7 @@ impl Model {
     }
 
     pub fn hit(&self, x: f32, y: f32) -> Option<Hit> {
+        if let Some(s) = &self.strip { return s.at(x, y).map(Hit::Cell); }
         self.targets().into_iter().find(|(_, r)| r.has(x, y)).map(|(h, _)| h)
     }
 
@@ -132,6 +177,11 @@ impl Model {
         match kind {
             Compact::Clock => {
                 p.text(&self.time, Font::Small, row(l, 60.0), WHITE, a);
+                if !self.shelf.is_empty() {
+                    let x = if self.battery.is_some() { l + 44.0 } else { r - 34.0 };
+                    p.text(TRAY, Font::IconTiny, row(x, 14.0), AMBER, a);
+                    p.text(&self.shelf.len().to_string(), Font::Small, row(x + 17.0, 20.0), AMBER, a);
+                }
                 if let Some((pct, ac)) = self.battery {
                     p.text(&format!("{pct}%"), Font::SmallRight, row(r - 71.0, 60.0), WHITE, a * 0.72);
                     p.circle(r - 3.0, h / 2.0, 3.0, battery_colour(pct, ac), a);
@@ -157,6 +207,11 @@ impl Model {
                 if v > 0.0 { p.rrect(R { w: (bar.w * v).max(6.0), ..bar }, 3.0, WHITE, a); }
                 p.text(&format!("{:.0}%", v * 100.0), Font::SmallRight, row(r - 38.0, 38.0), WHITE, a * 0.8);
             }
+            Compact::Note => {
+                let c = if self.say.bad { AMBER } else { WHITE };
+                p.text(self.say.icon, Font::IconSmall, row(11.0, 24.0), if self.say.bad { AMBER } else { GREEN }, a);
+                p.text(&self.say.text, Font::Small, row(41.0, r - 41.0 + 4.0), c, a);
+            }
             Compact::TimeUp => {
                 p.text(WATCH, Font::IconSmall, row(10.0, 26.0), AMBER, a);
                 p.text("Hết giờ!", Font::Small, row(44.0, r - 44.0), AMBER, a);
@@ -164,9 +219,24 @@ impl Model {
         }
     }
 
+    /// Thông tin duy nhất đủ chỗ trên giọt nước. `resume`: nhạc vừa tạm dừng, để sẵn nút phát.
+    pub fn draw_drop(&self, p: &Painter, kind: Compact, resume: bool, h: f32, a: f32) {
+        if a < 0.01 { return; }
+        let at = R::new(0.0, 0.0, DROP_W, h * 0.74);
+        let small = |s: &str, c| p.text(s, Font::Chip, at, c, a);
+        match kind {
+            Compact::Volume | Compact::Brightness => small(&format!("{:.0}%", self.level(kind == Compact::Brightness).1 * 100.0), WHITE),
+            Compact::Timer => small(&self.timer.label(Instant::now()), AMBER),
+            Compact::Music => p.text(PAUSE, Font::IconSmall, at, WHITE, a),
+            _ if resume => p.text(PLAY, Font::IconSmall, at, WHITE, a),
+            _ => small(&self.time, WHITE),
+        }
+    }
+
     pub fn draw_open(&self, p: &Painter, a: f32) {
         let a = smooth(0.45, 0.95, a);
         if a < 0.01 { return; }
+        if let Some(s) = &self.strip { return s.draw(p, a); }
         let (l, r) = (PAD, OPEN_W - PAD);
         p.text(&self.time, Font::Big, R::new(l, 12.0, 130.0, 46.0), WHITE, a);
         p.text(&self.date, Font::BodyRight, R::new(l + 110.0, 14.0, r - l - 110.0, 22.0), WHITE, a * 0.85);
@@ -218,12 +288,33 @@ impl Model {
                 Hit::TimerAdd => ("+1 phút".into(), Font::Chip),
                 Hit::TimerToggle => (if self.timer.running() { PAUSE } else { PLAY }.into(), Font::IconSmall),
                 Hit::TimerStop => (CLOSE.into(), Font::IconSmall),
-                Hit::Mute | Hit::Volume | Hit::Brightness => continue,
+                Hit::Item(i) => { self.draw_tile(p, &self.shelf[i], r, lift, a); continue; }
+                Hit::All => {
+                    let n = self.shelf.len();
+                    for d in [5.0, 0.0] { p.rrect(R::new(r.x + d, r.y + d - 2.0, r.w - 5.0, r.h - 5.0), 12.0, WHITE, a * (0.12 + lift * 0.5)); }
+                    p.text(&if n > TILES { format!("+{}", n - TILES) } else { n.to_string() }, Font::Chip, r, WHITE, a);
+                    p.text("Tất cả", Font::Tiny, R::new(r.x - 6.0, r.y + TILE + 1.0, r.w + 12.0, 17.0), WHITE, a * 0.72);
+                    continue;
+                }
+                Hit::Mute | Hit::Volume | Hit::Brightness | Hit::Cell(_) => continue,
             };
             let base = if matches!(h, Hit::Prev | Hit::Play | Hit::Next) { 0.0 } else { 0.13 };
             if base + lift > 0.0 { p.rrect(r, r.h / 2.0, WHITE, a * (base + lift)); }
             p.text(&label, font, r, WHITE, a);
         }
+    }
+
+    fn draw_tile(&self, p: &Painter, t: &Tile, r: R, lift: f32, a: f32) {
+        p.rrect(r, 12.0, WHITE, a * (0.10 + lift * 0.6));
+        match &t.pic {
+            Some((b, w, h)) => {
+                let k = (r.w - 8.0) / w.max(*h);
+                let (w, h) = (w * k, h * k);
+                p.bitmap(b, R::new(r.x + (r.w - w) / 2.0, r.y + (r.h - h) / 2.0, w, h), a);
+            }
+            None => p.text(NOTE_FILE, Font::Icon, r, WHITE, a * 0.8),
+        }
+        p.text(&t.name, Font::Tiny, R::new(r.x - 6.0, r.y + TILE + 1.0, r.w + 12.0, 17.0), WHITE, a * 0.72);
     }
 
     fn level(&self, bright: bool) -> (&'static str, f32) {
@@ -270,7 +361,9 @@ mod tests {
 
     fn model() -> Model {
         Model { time: String::new(), date: String::new(), battery: None, track: None, volume: Some((0.5, false)),
-            brightness: Some(50), timer: Timer::Off, show_timer: true, hot: None }
+            brightness: Some(50), timer: Timer::Off, show_timer: true, hot: None,
+            say: Say { icon: DONE, text: String::new(), w: 0.0, bad: false }, strip: None,
+            shelf: (0..7).map(|_| Tile { name: String::new(), pic: None }).collect() }
     }
 
     #[test]

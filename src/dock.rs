@@ -1,0 +1,771 @@
+//! Thanh ứng dụng thay cho taskbar. Cùng cách làm với đảo: một cửa sổ chỉ để hiển thị,
+//! một cửa sổ vô hình nhận chuột, và ngủ hẳn khi không có gì chuyển động.
+use crate::apps::{self, Ask, Got, Icon, Id, Shell};
+use crate::gpu::{Bitmap, Font, Gpu, Painter, Params, Surface};
+use crate::launcher::{self, Launcher};
+use crate::log;
+use crate::spring::Spring;
+use crate::ui::R;
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, VecDeque};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+use windows::core::{w, Result, HSTRING, PCWSTR};
+use windows::Win32::Foundation::*;
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Controls::WM_MOUSELEAVE;
+use windows::Win32::UI::Input::KeyboardAndMouse::*;
+use windows::Win32::UI::Shell::*;
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+const ICON: f32 = 40.0;
+const ZOOM: f32 = 54.0;
+const GAP: f32 = 9.0;
+const PAD: f32 = 11.0;
+const BAR: f32 = 58.0;
+/// Từ đáy thanh tới đáy biểu tượng; dấu chấm "đang mở" nằm trong khoảng này.
+const FOOT: f32 = 10.0;
+/// Từ đáy thanh tới mép dưới màn hình.
+const FLOAT: f32 = 8.0;
+const CANVAS: (f32, f32) = (1200.0, 150.0);
+const HIDE_AFTER: Duration = Duration::from_millis(450);
+const WM_WORKER: u32 = WM_APP + 20;
+const WM_BAR: u32 = WM_APP + 21;
+
+const WHITE: [f32; 3] = [1.0; 3];
+const AMBER: [f32; 3] = [1.0, 0.72, 0.25];
+
+#[derive(PartialEq)]
+pub enum Ev { Move(i32, i32), Leave, Down(i32), Up(i32), Middle(i32), Menu(i32), Window(u32, isize), Worker }
+
+thread_local!(static EVENTS: RefCell<VecDeque<Ev>> = const { RefCell::new(VecDeque::new()) });
+thread_local!(static HOOK: Cell<u32> = const { Cell::new(u32::MAX) });
+
+pub fn next_event() -> Option<Ev> { EVENTS.with_borrow_mut(|q| q.pop_front()) }
+
+fn push(e: Ev) {
+    EVENTS.with_borrow_mut(|q| match (q.back_mut(), &e) {
+        (Some(last @ Ev::Move(..)), Ev::Move(..)) => *last = e,
+        (Some(last), _) if *last == e => {}
+        _ => q.push_back(e),
+    });
+}
+
+unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    let (x, y) = (lp.0 as i16 as i32, (lp.0 >> 16) as i16 as i32);
+    match msg {
+        WM_MOUSEMOVE => {
+            let mut t = TRACKMOUSEEVENT { cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: hwnd, dwHoverTime: 0 };
+            let _ = TrackMouseEvent(&mut t);
+            push(Ev::Move(x, y));
+        }
+        WM_MOUSELEAVE => push(Ev::Leave),
+        WM_LBUTTONDOWN => { SetCapture(hwnd); push(Ev::Down(x)); }
+        WM_LBUTTONUP => { let _ = ReleaseCapture(); push(Ev::Up(x)); }
+        WM_MBUTTONUP => push(Ev::Middle(x)),
+        WM_RBUTTONUP => push(Ev::Menu(x)),
+        WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
+        WM_WORKER => push(Ev::Worker),
+        WM_BAR => {}
+        _ if msg == HOOK.get() => push(Ev::Window(wp.0 as u32, lp.0)),
+        _ => return DefWindowProcW(hwnd, msg, wp, lp),
+    }
+    LRESULT(0)
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Kind { Search, App, Line, Quick, Bell }
+
+struct Slot {
+    kind: Kind,
+    name: String,
+    path: String,
+    id: Id,
+    pinned: bool,
+    wins: Vec<HWND>,
+    /// Cỡ hiện tại; 0 khi mới thêm hoặc sắp biến mất.
+    size: Spring,
+    /// Lệch ngang khi đang đổi chỗ, và nảy lên khi mở hoặc cần chú ý.
+    shift: Spring,
+    hop: Spring,
+    alert: bool,
+    /// Đang chờ ứng dụng mở lên, nảy tới lúc này là thôi.
+    busy: Option<Instant>,
+}
+
+impl Slot {
+    fn new(kind: Kind, name: &str, size: f32) -> Self {
+        Self {
+            kind, name: name.into(), path: String::new(), id: Id::default(), pinned: kind != Kind::App, wins: Vec::new(),
+            size: Spring::at(size), shift: Spring::at(0.0), hop: Spring::at(0.0), alert: false, busy: None,
+        }
+    }
+    fn rest(&self) -> f32 { if self.kind == Kind::Line { 1.0 } else if self.pinned || !self.wins.is_empty() { ICON } else { 0.0 } }
+    fn gap(&self) -> f32 { GAP * (self.size.x / self.rest().max(1.0)).clamp(0.0, 1.0) }
+    fn jump(&mut self) { self.hop.to(0.0, 0.42, 0.42); self.hop.v = 190.0; }
+}
+
+/// Tâm từng biểu tượng tính từ giữa thanh, và bề rộng thanh.
+fn layout(sizes: impl Iterator<Item = (f32, f32)> + Clone) -> (Vec<f32>, f32) {
+    let total: f32 = sizes.clone().map(|(s, g)| s + g).sum::<f32>() - GAP + 2.0 * PAD;
+    let mut x = -total / 2.0 + PAD;
+    (sizes.map(|(s, g)| { let c = x + s / 2.0; x += s + g; c }).collect(), total)
+}
+
+/// Biểu tượng cách chuột `d` thì phóng to bao nhiêu: êm, và chỉ lan nhẹ sang hai bên.
+fn zoom(d: f32) -> f32 {
+    let t = (1.0 - d.abs() / (1.7 * (ICON + GAP))).clamp(0.0, 1.0);
+    ICON + (ZOOM - ICON) * t * t * (3.0 - 2.0 * t)
+}
+
+pub enum Pic { Wait, Raw(Icon), Ready(Bitmap), None }
+
+pub enum Action { Settings, Peek }
+
+pub struct Spot { pub mon: RECT, pub scale: f32 }
+
+pub struct Dock {
+    view: HWND,
+    touch: HWND,
+    surface: Surface,
+    spot: Spot,
+    dir: PathBuf,
+    /// Tự ẩn; và có giữ chỗ ở đáy màn hình không.
+    auto: bool,
+    reserve: bool,
+    shell: Shell,
+    known: HashMap<isize, Id>,
+    slots: Vec<Slot>,
+    pics: HashMap<String, Pic>,
+    active: HWND,
+    /// Vị trí chuột tính từ giữa thanh.
+    mouse: Option<f32>,
+    /// (biểu tượng, vị trí lúc nhấn, đã kéo đi chưa)
+    press: Option<(usize, f32, bool)>,
+    hide: Spring,
+    width: Spring,
+    label: Spring,
+    named: usize,
+    full: bool,
+    away: bool,
+    hide_at: Option<Instant>,
+    refresh_at: Option<Instant>,
+    /// Lúc cho tiến trình hỏi Shell nghỉ.
+    rest_at: Option<Instant>,
+    placed: Cell<(i32, i32, i32, i32)>,
+    pub launcher: Option<Launcher>,
+    animating: bool,
+    dirty: bool,
+    last: Instant,
+    snap: Option<PathBuf>,
+}
+
+fn window(ex: WINDOW_EX_STYLE, r: (i32, i32, i32, i32)) -> Result<HWND> {
+    unsafe {
+        let inst: HINSTANCE = GetModuleHandleW(None)?.into();
+        RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(wndproc), hInstance: inst, hCursor: LoadCursorW(None, IDC_ARROW)?, lpszClassName: w!("DynamicWindowsDock"), ..Default::default() });
+        CreateWindowExW(ex | WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, w!("DynamicWindowsDock"), w!("DynamicWindows Dock"),
+            WS_POPUP, r.0, r.1, r.2, r.3, None, None, Some(inst), None)
+    }
+}
+
+impl Dock {
+    pub fn new(gpu: &Gpu, spot: Spot, auto: bool, reserve: bool, dir: &Path) -> Result<Self> {
+        unsafe {
+            let m = spot.mon;
+            let size = (((CANVAS.0 * spot.scale) as i32).min(m.right - m.left) & !1, (CANVAS.1 * spot.scale) as i32);
+            let view = window(WS_EX_LAYERED | WS_EX_TRANSPARENT, ((m.left + m.right - size.0) / 2, m.bottom - size.1, size.0, size.1))?;
+            let touch = window(WINDOW_EX_STYLE(0), (m.left, m.bottom, 1, 1)).inspect_err(|_| { let _ = DestroyWindow(view); })?;
+            let surface = match gpu.surface(view, (size.0 as u32, size.1 as u32), true) {
+                Ok(s) => s,
+                Err(e) => { let _ = (DestroyWindow(view), DestroyWindow(touch)); return Err(e); }
+            };
+            HOOK.set(RegisterWindowMessageW(w!("SHELLHOOK")));
+            let _ = RegisterShellHookWindow(touch);
+            let mut shell = Shell::new(touch, WM_WORKER);
+            shell.ask(Ask::Pins(dir.join("dock.txt")));
+            let slots = vec![Slot::new(Kind::Search, "Tìm ứng dụng", ICON), Slot::new(Kind::Line, "", 1.0),
+                Slot::new(Kind::Quick, "Wi-Fi, âm thanh, pin", ICON), Slot::new(Kind::Bell, "Thông báo và lịch", ICON)];
+            let mut d = Self {
+                view, touch, surface, spot, dir: dir.into(), auto, reserve: false, shell, known: HashMap::new(), slots, pics: HashMap::new(),
+                active: GetForegroundWindow(), mouse: None, press: None, hide: Spring::at(1.0), width: Spring::at(200.0), label: Spring::at(0.0), named: 0,
+                full: false, away: false, hide_at: None, refresh_at: None, rest_at: None, placed: Cell::new((0, 0, 0, 0)), launcher: None,
+                animating: true, dirty: true, last: Instant::now(), snap: None,
+            };
+            if reserve && !auto { d.reserve(); }
+            d.reveal();
+            // Tự ẩn thì vẫn ló ra một lúc, để người dùng biết nó ở đâu.
+            if auto { d.hide_at = Some(Instant::now() + Duration::from_millis(1800)); }
+            let _ = ShowWindow(touch, SW_SHOWNOACTIVATE);
+            Ok(d)
+        }
+    }
+
+    fn bar(&self) -> APPBARDATA {
+        APPBARDATA { cbSize: std::mem::size_of::<APPBARDATA>() as u32, hWnd: self.touch, uCallbackMessage: WM_BAR, uEdge: ABE_BOTTOM, ..Default::default() }
+    }
+
+    /// Giữ chỗ ở đáy, để cửa sổ phóng to không nằm đè dưới thanh.
+    pub fn reserve(&mut self) {
+        let mut b = self.bar();
+        let m = self.spot.mon;
+        unsafe {
+            if self.reserve { SHAppBarMessage(ABM_REMOVE, &mut b); }
+            self.reserve = true;
+            SHAppBarMessage(ABM_NEW, &mut b);
+            let h = ((BAR + FLOAT + 4.0) * self.spot.scale) as i32;
+            b.rc = RECT { left: m.left, top: m.bottom - h, right: m.right, bottom: m.bottom };
+            SHAppBarMessage(ABM_QUERYPOS, &mut b);
+            b.rc.top = b.rc.bottom - h;
+            SHAppBarMessage(ABM_SETPOS, &mut b);
+        }
+        self.placed.set((0, 0, 0, 0));
+        self.place();
+    }
+
+    pub fn differs(&self, s: &Spot) -> bool { self.spot.mon != s.mon || self.spot.scale != s.scale }
+
+    /// Lưu khung kế tiếp ra file (chỉ dùng khi thử nghiệm).
+    pub fn snap_to(&mut self, p: PathBuf) { self.snap = Some(p); self.dirty = true; }
+
+    pub fn reserving(&self) -> bool { self.reserve }
+
+    fn shown(&self) -> bool { self.hide.target == 0.0 }
+
+    fn reveal(&mut self) {
+        self.hide_at = None;
+        if self.full || self.away || self.shown() { return; }
+        self.hide.to(0.0, 0.42, 0.80);
+        self.wake();
+        self.raise();
+        self.place();
+    }
+
+    fn conceal(&mut self) {
+        self.hide_at = None;
+        self.hide.to(1.0, 0.34, 1.0);
+        self.mouse = None;
+        self.wake();
+        self.place();
+    }
+
+    /// Nhường chỗ khi có ứng dụng toàn màn hình, hoặc khi taskbar thật tạm hiện ra.
+    pub fn yield_to(&mut self, full: bool, away: bool) {
+        if (full, away) == (self.full, self.away) { return; }
+        (self.full, self.away) = (full, away);
+        if full || away { self.launcher = None; self.conceal(); } else if self.auto { self.place(); } else { self.reveal(); }
+    }
+
+    pub fn raise(&self) {
+        if self.full || self.away { return; }
+        for h in [self.view, self.touch] {
+            unsafe { let _ = SetWindowPos(h, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE); }
+        }
+    }
+
+    /// Vùng nhận chuột: khớp thanh khi đang hiện, một vạch mảnh sát đáy khi đang ẩn.
+    fn place(&self) {
+        let (m, s) = (self.spot.mon, self.spot.scale);
+        let mid = (m.left + m.right) / 2;
+        let r = if self.full || self.away {
+            (m.left, m.bottom, 1, 1)
+        } else if self.shown() {
+            let inside = self.mouse.is_some();
+            let half = ((self.rest_width() / 2.0 + if inside { 26.0 } else { 0.0 }) * s) as i32;
+            let h = ((BAR + FLOAT + if inside { ZOOM - ICON + 2.0 } else { 0.0 }) * s) as i32;
+            (mid - half, m.bottom - h, half * 2, h)
+        } else {
+            let half = (m.right - m.left) / 4;
+            (mid - half, m.bottom - 2, half * 2, 2)
+        };
+        if self.placed.replace(r) != r {
+            unsafe { let _ = SetWindowPos(self.touch, Some(HWND_TOPMOST), r.0, r.1, r.2, r.3, SWP_NOACTIVATE); }
+        }
+    }
+
+    fn rest_width(&self) -> f32 { layout(self.slots.iter().map(|s| (s.rest(), if s.rest() > 0.0 { GAP } else { 0.0 }))).1 }
+
+    /// Nhiều ứng dụng quá thì thu nhỏ cả thanh cho vừa màn hình.
+    fn fit(&self) -> f32 {
+        let room = (self.spot.mon.right - self.spot.mon.left) as f32 / self.spot.scale;
+        ((room.min(CANVAS.0) - 60.0) / (self.rest_width() + 30.0)).min(1.0)
+    }
+
+    fn wake(&mut self) {
+        if !self.animating { self.animating = true; self.last = Instant::now(); }
+        self.dirty = true;
+        unsafe { let _ = ShowWindow(self.view, SW_SHOWNOACTIVATE); }
+    }
+
+    /// Đổi toạ độ ngang trong cửa sổ chuột sang khoảng cách tới giữa thanh.
+    fn local(&self, x: i32) -> f32 {
+        let w = self.placed.get().2;
+        (x as f32 - w as f32 / 2.0) / self.spot.scale / self.fit()
+    }
+
+    fn at(&self, x: f32) -> Option<usize> {
+        let (c, _) = layout(self.slots.iter().map(|s| (s.size.x, s.gap())));
+        self.slots.iter().zip(c).position(|(s, c)| s.kind != Kind::Line && s.size.x > 8.0 && (x - c).abs() <= (s.size.x + GAP) / 2.0)
+    }
+
+    pub fn handle(&mut self, e: Ev) -> Option<Action> {
+        match e {
+            Ev::Move(x, _) => {
+                self.hide_at = None;
+                if !self.shown() { self.reveal(); return None; }
+                let x = self.local(x);
+                let fresh = self.mouse.replace(x).is_none();
+                if fresh { self.place(); }
+                if let Some(i) = self.at(x) { self.named = i; }
+                self.drag(x);
+                self.wake();
+            }
+            Ev::Leave => {
+                if self.press.is_some_and(|p| p.2) { return None; }
+                self.mouse = None;
+                self.place();
+                self.wake();
+                self.maybe_hide();
+            }
+            Ev::Down(x) => {
+                let x = self.local(x);
+                self.press = self.at(x).map(|i| (i, x, false));
+                self.wake();
+            }
+            Ev::Up(x) => {
+                let (i, _, moved) = self.press.take()?;
+                self.wake();
+                if moved { self.slots[i].shift.to(0.0, 0.32, 0.8); self.save(); }
+                else if self.at(self.local(x)) == Some(i) { self.click(i); }
+            }
+            Ev::Middle(x) => if let Some(i) = self.at(self.local(x)) {
+                if self.slots[i].kind == Kind::App { self.open(i); }
+            },
+            Ev::Menu(x) => return self.menu(self.at(self.local(x))),
+            Ev::Window(code, h) => self.window_event(code, HWND(h as _)),
+            Ev::Worker => {
+                while let Some(g) = self.shell.next() { self.got(g); }
+                if self.shell.idle() { self.rest_at = Some(Instant::now() + Duration::from_secs(3)); }
+            }
+        }
+        None
+    }
+
+    fn window_event(&mut self, code: u32, h: HWND) {
+        const CREATED: u32 = 1;
+        const DESTROYED: u32 = 2;
+        const ACTIVE: u32 = 4;
+        const RUDE: u32 = 0x8004;
+        const FLASH: u32 = 0x8006;
+        match code {
+            ACTIVE | RUDE => {
+                // Windows gửi 0 khi vừa bấm lên chính các cửa sổ của mình: giữ nguyên.
+                if h.is_invalid() { return; }
+                self.active = h;
+                for s in &mut self.slots { if s.wins.contains(&h) { s.alert = false; } }
+                self.refresh_at = Some(Instant::now() + Duration::from_millis(60));
+                self.dirty = true;
+            }
+            FLASH => {
+                let active = self.active;
+                if let Some(s) = self.slots.iter_mut().find(|s| s.wins.contains(&h)) {
+                    if h != active && !std::mem::replace(&mut s.alert, true) { s.jump(); self.wake(); }
+                }
+            }
+            CREATED | DESTROYED => self.refresh_at = Some(Instant::now() + Duration::from_millis(60)),
+            _ => {}
+        }
+    }
+
+    fn got(&mut self, g: Got) {
+        match g {
+            Got::Pins(p) => {
+                for (i, p) in p.into_iter().enumerate() {
+                    let mut s = Slot::new(Kind::App, &p.name, 0.0);
+                    (s.path, s.id, s.pinned) = (p.path, p.id, true);
+                    self.want(&s.path);
+                    self.slots.insert(1 + i, s);
+                }
+                self.refresh();
+            }
+            Got::Installed(v) => if let Some(l) = &mut self.launcher { l.fill(v, &self.dir); },
+            Got::Opened(true) => {}
+            Got::Opened(false) => {
+                log::line("Không mở được một ứng dụng từ thanh");
+                for s in &mut self.slots { s.busy = None; }
+            }
+            Got::Gone => {
+                log::line("Tiến trình hỏi Shell dừng giữa chừng");
+                for p in self.pics.values_mut().filter(|p| matches!(p, Pic::Wait)) { *p = Pic::None; }
+            }
+            Got::Icon(path, name, icon) => {
+                for s in self.slots.iter_mut().filter(|s| s.path == path && !s.pinned) {
+                    if let Some(n) = &name { s.name = n.clone(); }
+                }
+                if icon.is_none() {
+                    // AUMID không có trong menu Start: lấy biểu tượng từ file chạy.
+                    let retry: Vec<String> = self.slots.iter_mut().filter(|s| s.path == path && !s.pinned && !s.id.exe.is_empty() && s.path != s.id.exe)
+                        .map(|s| { s.path = s.id.exe.clone(); s.path.clone() }).collect();
+                    for p in retry { self.want(&p); }
+                }
+                self.pics.insert(path, icon.map_or(Pic::None, Pic::Raw));
+                if let Some(l) = &mut self.launcher { l.dirty = true; }
+                self.wake();
+            }
+        }
+    }
+
+    fn want(&mut self, path: &str) {
+        if self.pics.contains_key(path) { return; }
+        self.pics.insert(path.into(), Pic::Wait);
+        self.shell.ask(Ask::Icon(path.into(), (ZOOM * self.spot.scale).ceil() as i32));
+    }
+
+    /// Đọc lại các cửa sổ đang mở và gom theo ứng dụng.
+    fn refresh(&mut self) {
+        self.refresh_at = None;
+        let wins = apps::windows(&mut self.known);
+        for s in &mut self.slots { s.wins.clear(); }
+        for (h, id) in wins {
+            if let Some(s) = self.slots.iter_mut().find(|s| s.kind == Kind::App && s.id.same(&id)) {
+                s.wins.push(h);
+                continue;
+            }
+            let mut s = Slot::new(Kind::App, &apps::title(h), 0.0);
+            s.path = id.aumid.as_ref().map_or(id.exe.clone(), |a| format!("shell:AppsFolder\\{a}"));
+            s.id = id;
+            s.wins.push(h);
+            self.want(&s.path);
+            let at = self.slots.iter().position(|s| s.kind == Kind::Line).unwrap_or(0);
+            self.slots.insert(at, s);
+        }
+        for s in &mut self.slots {
+            if s.wins.is_empty() { s.alert = false; } else { s.busy = None; }
+        }
+        self.place();
+        self.wake();
+    }
+
+    fn click(&mut self, i: usize) {
+        let s = &self.slots[i];
+        match s.kind {
+            Kind::Search => return self.search(),
+            Kind::Quick => return chord(VK_A),
+            Kind::Bell => return chord(VK_N),
+            Kind::Line => return,
+            Kind::App => {}
+        }
+        match s.wins.iter().position(|h| *h == self.active) {
+            _ if s.wins.is_empty() => self.open(i),
+            // Đang dùng cửa sổ duy nhất: thu nhỏ. Có nhiều cửa sổ: sang cái lâu chưa dùng nhất.
+            Some(_) if s.wins.len() == 1 => unsafe {
+                if IsIconic(s.wins[0]).as_bool() { focus(s.wins[0]); } else { let _ = ShowWindowAsync(s.wins[0], SW_MINIMIZE); }
+            },
+            Some(_) => focus(*s.wins.last().unwrap()),
+            None => focus(s.wins[0]),
+        }
+    }
+
+    fn open(&mut self, i: usize) {
+        let s = &mut self.slots[i];
+        s.jump();
+        if s.wins.is_empty() { s.busy = Some(Instant::now() + Duration::from_secs(6)); }
+        let path = s.path.clone();
+        self.start(&path);
+    }
+
+    fn start(&mut self, path: &str) {
+        launcher::count(&self.dir, path);
+        self.shell.ask(Ask::Open(path.into()));
+    }
+
+    fn search(&mut self) {
+        if self.launcher.take().is_some() { return self.closed(); }
+        let m = self.spot.mon;
+        let foot = m.bottom - ((BAR + FLOAT + 10.0) * self.spot.scale) as i32;
+        match Launcher::open((m.left + m.right) / 2, foot, self.spot.scale) {
+            Ok(l) => { self.launcher = Some(l); self.shell.ask(Ask::Installed); }
+            Err(e) => log::line(&format!("Không mở được tìm kiếm: {e}")),
+        }
+    }
+
+    pub fn launcher_event(&mut self, e: launcher::Ev) {
+        let Some(l) = &mut self.launcher else { return };
+        match l.handle(e) {
+            Some(launcher::Action::Open(p)) => {
+                self.launcher = None;
+                match self.slots.iter().position(|s| s.path == p) {
+                    Some(i) => self.open(i),
+                    None => self.start(&p),
+                }
+                self.closed();
+            }
+            Some(launcher::Action::Close) => { self.launcher = None; self.closed(); }
+            None => {}
+        }
+    }
+
+    /// Bỏ biểu tượng chỉ dùng trong ô tìm kiếm.
+    fn closed(&mut self) {
+        self.rest_at = Some(Instant::now() + Duration::from_secs(1));
+        self.maybe_hide();
+        let keep: Vec<&String> = self.slots.iter().map(|s| &s.path).collect();
+        self.pics.retain(|p, _| keep.contains(&p));
+    }
+
+    fn maybe_hide(&mut self) {
+        if self.auto && self.shown() && self.mouse.is_none() && self.launcher.is_none() { self.hide_at = Some(Instant::now() + HIDE_AFTER); }
+    }
+
+    /// Kéo biểu tượng để đổi thứ tự.
+    fn drag(&mut self, x: f32) {
+        let Some((i, from, moved)) = self.press else { return };
+        if self.slots[i].kind != Kind::App || !self.slots[i].pinned || (!moved && (x - from).abs() < 7.0) { return; }
+        let (c, _) = layout(self.slots.iter().map(|s| (s.size.x, s.gap())));
+        let step = ICON + GAP;
+        let other = if x > c[i] + step * 0.55 { i + 1 } else if x < c[i] - step * 0.55 { i - 1 } else { i };
+        let mut i = i;
+        if other != i && self.slots.get(other).is_some_and(|s| s.kind == Kind::App && s.pinned) {
+            // Biểu tượng bị vượt qua trượt sang chỗ mới thay vì nhảy.
+            let d = if other > i { step } else { -step };
+            self.slots.swap(i, other);
+            self.slots[i].shift.x += d;
+            self.slots[i].shift.to(0.0, 0.30, 0.82);
+            i = other;
+        }
+        let (c, _) = layout(self.slots.iter().map(|s| (s.size.x, s.gap())));
+        self.slots[i].shift.to(x - c[i], 0.05, 1.0);
+        self.slots[i].shift.snap();
+        self.press = Some((i, from, true));
+        self.named = i;
+    }
+
+    fn save(&self) {
+        let t: String = self.slots.iter().filter(|s| s.kind == Kind::App && s.pinned).map(|s| format!("{}\n", s.path)).collect();
+        if let Err(e) = std::fs::write(self.dir.join("dock.txt"), t) { log::line(&format!("Không lưu được thanh ứng dụng: {e}")); }
+    }
+
+    fn menu(&mut self, i: Option<usize>) -> Option<Action> {
+        let app = i.filter(|i| self.slots[*i].kind == Kind::App);
+        let pick = unsafe {
+            let m = CreatePopupMenu().ok()?;
+            let add = |id: usize, t: &str| { let _ = AppendMenuW(m, MF_STRING, id, &HSTRING::from(t.replace('&', "&&"))); };
+            let line = || { let _ = AppendMenuW(m, MF_SEPARATOR, 0, PCWSTR::null()); };
+            if let Some(i) = app {
+                let s = &self.slots[i];
+                for (n, h) in s.wins.iter().take(12).enumerate() {
+                    let t = apps::title(*h);
+                    add(100 + n, &if t.chars().count() > 50 { t.chars().take(48).collect::<String>() + "…" } else { t });
+                }
+                if !s.wins.is_empty() { line(); }
+                add(1, if s.wins.is_empty() { "Mở" } else { "Mở thêm cửa sổ" });
+                add(2, if s.pinned { "Bỏ ghim" } else { "Ghim vào thanh" });
+                if !s.wins.is_empty() { add(3, if s.wins.len() > 1 { "Đóng tất cả cửa sổ" } else { "Đóng cửa sổ" }); }
+            } else {
+                add(10, "Hiện taskbar Windows trong 20 giây");
+                add(11, "Cài đặt…");
+            }
+            let mut p = POINT::default();
+            let _ = GetCursorPos(&mut p);
+            let _ = SetForegroundWindow(self.touch);
+            let r = TrackPopupMenu(m, TPM_RETURNCMD | TPM_NONOTIFY | TPM_BOTTOMALIGN, p.x, p.y, None, self.touch, None);
+            let _ = DestroyMenu(m);
+            r.0 as usize
+        };
+        match (pick, app) {
+            (10, _) => return Some(Action::Peek),
+            (11, _) => return Some(Action::Settings),
+            (1, Some(i)) => self.open(i),
+            (2, Some(i)) => {
+                self.slots[i].pinned ^= true;
+                // Ghim mới thì đứng cuối nhóm đã ghim, bỏ ghim thì về đầu nhóm đang mở.
+                let s = self.slots.remove(i);
+                let at = 1 + self.slots.iter().filter(|s| s.kind == Kind::App && s.pinned).count();
+                self.slots.insert(at, s);
+                self.save();
+                self.place();
+                self.wake();
+            }
+            (3, Some(i)) => for h in &self.slots[i].wins { unsafe { let _ = PostMessageW(Some(*h), WM_CLOSE, WPARAM(0), LPARAM(0)); } },
+            (n @ 100.., Some(i)) => if let Some(h) = self.slots[i].wins.get(n - 100) { focus(*h); },
+            _ => {}
+        }
+        self.maybe_hide();
+        None
+    }
+
+    /// Trả về true khi nên dọn bộ nhớ đồ hoạ.
+    pub fn tick(&mut self) -> bool {
+        let now = Instant::now();
+        if self.refresh_at.is_some_and(|t| now >= t) { self.refresh(); }
+        if self.hide_at.is_some_and(|t| now >= t) { self.conceal(); }
+        if self.rest_at.is_some_and(|t| now >= t) {
+            self.rest_at = None;
+            if self.launcher.is_none() {
+                if self.shell.idle() { self.shell.rest(); }
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn deadline(&self) -> Option<Instant> { self.refresh_at.into_iter().chain(self.hide_at).chain(self.rest_at).min() }
+
+    pub fn waitable(&self) -> Option<HANDLE> { (self.animating || self.dirty).then_some(self.surface.waitable) }
+
+    pub fn frame(&mut self, gpu: &Gpu, tint: f32, motion: bool) -> Result<()> {
+        let now = Instant::now();
+        let dt = (now - self.last).as_secs_f32().min(1.0 / 30.0);
+        self.last = now;
+        let drag = self.press.filter(|p| p.2).map(|p| p.0);
+        // Độ phóng tính theo bố cục lúc nghỉ, nên không rung khi thanh nở ra.
+        let (rest, _) = layout(self.slots.iter().map(|s| (s.rest(), if s.rest() > 0.0 { GAP } else { 0.0 })));
+        let mouse = self.mouse.filter(|_| motion && drag.is_none());
+        for (i, s) in self.slots.iter_mut().enumerate() {
+            let want = if s.rest() == ICON { mouse.map_or(ICON, |m| zoom(m - rest[i])) } else { s.rest() };
+            s.size.to(want, if s.size.x < 20.0 || want == 0.0 { 0.38 } else { 0.20 }, if s.size.x < 20.0 { 0.72 } else { 0.95 });
+            if s.busy.is_some_and(|b| now < b) { if s.hop.x.abs() < 0.3 && s.hop.v.abs() < 14.0 { s.jump(); } } else { s.busy = None; }
+        }
+        self.width.to(layout(self.slots.iter().map(|s| (s.size.target, if s.size.target > 0.0 { GAP } else { 0.0 }))).1, 0.24, 0.9);
+        let over = mouse.and_then(|m| self.at(m));
+        self.label.to(if over.is_some() { 1.0 } else { 0.0 }, 0.20, 1.0);
+        let mut still = true;
+        {
+            let held = drag;
+            let all = self.slots.iter_mut().enumerate().flat_map(|(i, s)| {
+                let shift = if Some(i) == held { None } else { Some(&mut s.shift) };
+                [Some(&mut s.size), shift, Some(&mut s.hop)].into_iter().flatten()
+            });
+            for s in all.chain([&mut self.hide, &mut self.width, &mut self.label]) {
+                if motion { s.step(dt); } else { s.snap(); }
+                let eps = if s.target.abs() <= 1.0 && s.x.abs() <= 1.0 { 0.004 } else { 0.06 };
+                if s.settled(eps) { s.snap(); } else { still = false; }
+            }
+        }
+        if self.slots.iter().any(|s| s.busy.is_some()) { still = false; }
+        self.slots.retain(|s| s.rest() > 0.0 || s.size.x > 0.5);
+        self.animating = !still;
+        self.dirty = false;
+        for p in self.pics.values_mut() {
+            if let Pic::Raw(i) = p { *p = gpu.bitmap(i.w, i.h, &i.px).map_or(Pic::None, Pic::Ready); }
+        }
+
+        let (s, k) = (self.spot.scale * self.fit(), self.surface.size);
+        let half = [self.width.x / 2.0 * s, BAR / 2.0 * s];
+        let down = self.hide.x * (BAR + FLOAT + 26.0) * s;
+        let p = Params {
+            canvas: [k.0 as f32, k.1 as f32],
+            center: [k.0 as f32 / 2.0, k.1 as f32 - FLOAT * s - half[1] + down],
+            half, radius: 20.0 * s, scale: s, frost_tint: tint, open: 0.35, bleed: 90.0 * s, ..Default::default()
+        };
+        let snap = self.snap.take();
+        gpu.draw(&self.surface, &p, None, snap.as_deref(), |g| self.paint(g, over))?;
+        if still && self.hide.x == 1.0 { unsafe { let _ = ShowWindow(self.view, SW_HIDE); } }
+        Ok(())
+    }
+
+    fn paint(&self, g: &Painter, over: Option<usize>) {
+        g.from_left();
+        let (c, _) = layout(self.slots.iter().map(|s| (s.size.x, s.gap())));
+        let mid = self.width.x / 2.0;
+        let held = self.press.filter(|p| p.2).map(|p| p.0);
+        // Biểu tượng đang kéo vẽ sau cùng để nằm trên.
+        let order = (0..self.slots.len()).filter(|i| Some(*i) != held).chain(held);
+        for i in order {
+            let s = &self.slots[i];
+            let x = mid + c[i] + s.shift.x;
+            if s.kind == Kind::Line {
+                g.rrect(R { x: x - 0.5, y: 14.0, w: 1.0, h: BAR - 28.0 }, 0.5, WHITE, 0.22);
+                continue;
+            }
+            let press = self.press.is_some_and(|p| p.0 == i && !p.2);
+            let size = s.size.x * if press { 0.92 } else { 1.0 };
+            let show = (s.size.x / ICON).min(1.0);
+            let r = R { x: x - size / 2.0, y: BAR - FOOT - s.size.x + (s.size.x - size) / 2.0 - s.hop.x.max(0.0), w: size, h: size };
+            let glyph = match s.kind { Kind::Search => "\u{E721}", Kind::Quick => "\u{E9E9}", Kind::Bell => "\u{EA8F}", _ => "" };
+            if !glyph.is_empty() {
+                g.rrect(r, size * 0.26, WHITE, 0.13);
+                g.zoomed(r, ICON, |r| g.text(glyph, Font::IconBig, r, WHITE, 0.95));
+                continue;
+            }
+            match self.pics.get(&s.path) {
+                Some(Pic::Ready(b)) => g.bitmap(b, r, show),
+                _ => {
+                    g.rrect(r, size * 0.26, WHITE, 0.13 * show);
+                    let first: String = s.name.chars().take(1).collect::<String>().to_uppercase();
+                    g.zoomed(r, ICON, |r| g.text(&first, Font::Mid, r, WHITE, 0.9 * show));
+                }
+            }
+            if !s.wins.is_empty() {
+                let on = s.wins.contains(&self.active);
+                let w = if on { 14.0 } else { 4.0 };
+                g.rrect(R { x: x - w / 2.0, y: BAR - 6.0, w, h: 3.0 }, 1.5, if s.alert { AMBER } else { WHITE }, if on || s.alert { 0.95 } else { 0.6 } * show);
+            }
+        }
+        let i = over.unwrap_or(self.named);
+        if let Some(s) = self.slots.get(i).filter(|_| self.label.x > 0.01) {
+            let w = g.measure(&s.name, Font::Mid).min(260.0) + 22.0;
+            let r = R { x: mid + c[i] - w / 2.0, y: BAR - FOOT - s.size.x - 38.0 + 4.0 * (1.0 - self.label.x), w, h: 28.0 };
+            g.rrect(r, 9.0, [0.07, 0.075, 0.09], 0.93 * self.label.x);
+            g.outline(r.inset(0.5), 8.5, 1.0, WHITE, 0.14 * self.label.x);
+            g.text(&s.name, Font::Mid, R { x: r.x + 6.0, w: r.w - 12.0, ..r }, WHITE, 0.95 * self.label.x);
+        }
+    }
+
+    pub fn launcher_frame(&mut self, gpu: &Gpu, tint: f32, motion: bool) -> Result<()> {
+        let Some(mut l) = self.launcher.take() else { return Ok(()) };
+        for p in l.visible() { self.want(&p); }
+        for p in self.pics.values_mut() {
+            if let Pic::Raw(i) = p { *p = gpu.bitmap(i.w, i.h, &i.px).map_or(Pic::None, Pic::Ready); }
+        }
+        let r = l.frame(gpu, &self.pics, tint, motion);
+        self.launcher = Some(l);
+        r
+    }
+}
+
+impl Drop for Dock {
+    fn drop(&mut self) {
+        self.launcher = None;
+        unsafe {
+            if self.reserve { SHAppBarMessage(ABM_REMOVE, &mut self.bar()); }
+            let _ = DeregisterShellHookWindow(self.touch);
+            let _ = DestroyWindow(self.touch);
+            let _ = DestroyWindow(self.view);
+        }
+        EVENTS.with_borrow_mut(|q| q.clear());
+    }
+}
+
+pub fn focus(h: HWND) {
+    unsafe {
+        if IsIconic(h).as_bool() { let _ = ShowWindowAsync(h, SW_RESTORE); }
+        let _ = SetForegroundWindow(h);
+    }
+}
+
+/// Phím Windows + một phím: bảng nhanh, trung tâm thông báo.
+fn chord(k: VIRTUAL_KEY) {
+    let key = |vk, up| INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: vk, dwFlags: if up { KEYEVENTF_KEYUP } else { KEYBD_EVENT_FLAGS(0) }, ..Default::default() } } };
+    unsafe { SendInput(&[key(VK_LWIN, false), key(k, false), key(k, true), key(VK_LWIN, true)], std::mem::size_of::<INPUT>() as i32); }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn icons_are_centred_and_never_overlap() {
+        let sizes = [ICON, 1.0, ZOOM, ICON];
+        let (c, w) = layout(sizes.iter().map(|s| (*s, GAP)));
+        assert!((c[0] - ICON / 2.0 - PAD + w / 2.0).abs() < 0.01 && (w / 2.0 - PAD - c[3] - ICON / 2.0).abs() < 0.01);
+        for i in 1..4 { assert!((c[i] - c[i - 1] - sizes[i] / 2.0 - sizes[i - 1] / 2.0 - GAP).abs() < 0.01); }
+    }
+
+    #[test]
+    fn zoom_peaks_under_the_mouse_and_fades_out() {
+        assert_eq!(zoom(0.0), ZOOM);
+        assert!(zoom(20.0) > zoom(49.0) && zoom(49.0) > ICON);
+        assert_eq!(zoom(-90.0), ICON);
+    }
+}

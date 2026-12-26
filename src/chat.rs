@@ -1,0 +1,835 @@
+//! Gửi file hoặc chữ qua Messenger đang mở trong trình duyệt hoặc qua Zalo, bằng UI Automation:
+//! đọc các cuộc trò chuyện gần đây, mở đúng người đã chọn, dán và nhấn gửi.
+//! Chạy trong tiến trình phụ `--chat`. Không lưu gì ra đĩa.
+//!
+//! Quy tắc: thà dừng lại và báo còn hơn gửi nhầm. Trước khi dán và trước khi nhấn gửi đều kiểm
+//! tra lại cửa sổ, người nhận và ô đang được gõ. Zalo không có mã cho từng người, nên hai cuộc
+//! trò chuyện trùng tên thì không cho chọn.
+use crate::helper::{get_num, get_text, put, From, Helper};
+use crate::shelf::{self, Item};
+use crate::apps;
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::io::{BufWriter, Write};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+use windows::core::{w, Interface, BOOL, BSTR, PCWSTR};
+use windows::Win32::Foundation::*;
+use windows::Win32::System::Com::*;
+use windows::Win32::System::Variant::VARIANT;
+use windows::Win32::UI::Accessibility::*;
+use windows::Win32::UI::Input::KeyboardAndMouse::*;
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+const BROWSERS: [&str; 6] = ["msedge.exe", "chrome.exe", "brave.exe", "browser.exe", "vivaldi.exe", "opera.exe"];
+const MAX_PEOPLE: usize = 12;
+
+#[derive(Clone, PartialEq, Debug)]
+pub struct Person {
+    pub id: String,
+    pub name: String,
+    /// Có cuộc trò chuyện khác cùng tên và không có cách nào phân biệt.
+    pub twin: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Site { Messenger, Zalo }
+
+impl Site {
+    pub fn name(self) -> &'static str { match self { Self::Messenger => "Messenger", Self::Zalo => "Zalo" } }
+    pub fn key(self) -> char { match self { Self::Messenger => 'M', Self::Zalo => 'Z' } }
+}
+
+pub enum Got { Ready(bool), People(Vec<Person>), Sent, Failed(String), Gone }
+
+pub struct Chat(Helper<Got>);
+
+fn escape(s: &str) -> String { s.replace('\r', "").replace('\n', "\u{1}").replace('\t', "\u{2}") }
+fn unescape(s: &str) -> String { s.replace('\u{1}', "\n").replace('\u{2}', "\t") }
+
+impl Chat {
+    /// `test`: chỉ dùng khi chạy thử, thay Messenger bằng một địa chỉ trên máy này.
+    pub fn new(hwnd: HWND, msg: u32, test: Option<String>) -> Self {
+        Self(Helper::new(["--chat".to_string()].into_iter().chain(test).collect(), read, hwnd, msg))
+    }
+    /// Messenger có đang mở không. Không đổi thẻ trình duyệt.
+    pub fn check(&mut self) { self.0.ask("R\n"); }
+    pub fn people(&mut self, on: Site) { self.0.ask(&format!("L{}\n", on.key())); }
+    pub fn send(&mut self, on: Site, to: &Person, items: &[Item]) {
+        let mut s = format!("S{}\t{}\t{}", on.key(), to.id, escape(&to.name));
+        for i in items { s += &match &i.text { Some(t) => format!("\tT{}", escape(t)), None => format!("\tF{}", i.path.display()) }; }
+        self.0.ask(&(s + "\n"));
+    }
+    pub fn next(&mut self) -> Option<Got> { self.0.next().map(|g| g.unwrap_or(Got::Gone)) }
+    pub fn idle(&self) -> bool { self.0.idle() }
+    pub fn rest(&mut self) { self.0.rest(); }
+}
+
+fn write(w: &mut impl Write, g: &Got) -> std::io::Result<()> {
+    match g {
+        Got::Ready(ok) => w.write_all(if *ok { b"Y" } else { b"N" })?,
+        Got::Sent => w.write_all(b"S")?,
+        Got::Gone => {}
+        Got::Failed(e) => { w.write_all(b"E")?; put(w, e.as_bytes())?; }
+        Got::People(v) => {
+            w.write_all(b"L")?;
+            w.write_all(&(v.len() as u32).to_le_bytes())?;
+            for p in v { put(w, p.id.as_bytes())?; put(w, p.name.as_bytes())?; w.write_all(&[p.twin as u8])?; }
+        }
+    }
+    w.flush()
+}
+
+fn read(r: &mut From) -> Option<Got> { read_from(r) }
+fn read_from(r: &mut impl std::io::Read) -> Option<Got> {
+    let mut tag = [0];
+    r.read_exact(&mut tag).ok()?;
+    Some(match tag[0] {
+        b'Y' => Got::Ready(true),
+        b'N' => Got::Ready(false),
+        b'S' => Got::Sent,
+        b'E' => Got::Failed(get_text(r)?),
+        b'L' => Got::People((0..get_num(r)?).map(|_| Some(Person { id: get_text(r)?, name: get_text(r)?, twin: { r.read_exact(&mut tag).ok()?; tag[0] != 0 } })).collect::<Option<_>>()?),
+        _ => return None,
+    })
+}
+
+/// Phần đường dẫn sau tên miền nếu địa chỉ đúng là trang chat; so tên miền chính xác để
+/// trang giả mạo không lọt vào.
+fn page<'a>(url: &'a str, test: Option<&str>) -> Option<&'a str> {
+    let rest = url.strip_prefix("https://").or_else(|| test.and(url.strip_prefix("http://")))?;
+    let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
+    let path = path.split(['?', '#']).next().unwrap_or("");
+    let on = |d: &str| host == d || host.strip_suffix(d).is_some_and(|s| s.ends_with('.'));
+    let inbox = path == "messages" || path.starts_with("messages/");
+    let ok = match test { Some(t) => host == t && inbox, None => on("messenger.com") || (on("facebook.com") && inbox) };
+    ok.then_some(path)
+}
+
+/// Mã cuộc trò chuyện: phần sau `/t/`.
+fn thread(url: &str, test: Option<&str>) -> Option<String> {
+    let mut parts = page(url, test)?.split('/').skip_while(|p| *p != "t").skip(1);
+    parts.next().filter(|id| !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '.')).map(Into::into)
+}
+
+/// Chữ dành cho trình đọc màn hình, không phải tên người.
+fn is_name(s: &str) -> bool {
+    let l = s.trim().to_lowercase();
+    !l.is_empty() && !["unread", "tin nhắn chưa đọc", "chưa đọc", "active", "đang hoạt động", "online"].iter().any(|b| l.starts_with(b)) && l.chars().any(char::is_alphanumeric)
+}
+
+fn blank(s: &str) -> bool { s.chars().all(|c| c.is_whitespace() || matches!(c, '\u{FFFC}' | '\u{200B}' | '\u{FEFF}' | '\0')) }
+
+type Res<T> = Result<T, String>;
+
+/// Hỏi lại đều đặn tới khi có kết quả hoặc hết giờ.
+fn until<T>(ms: u64, mut f: impl FnMut() -> Option<T>) -> Option<T> {
+    let end = Instant::now() + Duration::from_millis(ms);
+    loop {
+        if let Some(v) = f() { return Some(v); }
+        if Instant::now() >= end { return None; }
+        std::thread::sleep(Duration::from_millis(80));
+    }
+}
+
+struct Web {
+    uia: IUIAutomation,
+    test: Option<String>,
+    owner: HWND,
+    /// Cửa sổ đang được dùng ngầm; trả về như cũ khi xong mỗi yêu cầu.
+    veil: RefCell<Option<Veil>>,
+    /// Thẻ trình duyệt người dùng đang xem trước khi mình chuyển sang thẻ Messenger.
+    tab: RefCell<Option<IUIAutomationElement>>,
+}
+
+/// Dấu đặt trên cửa sổ đang bị làm trong suốt, giữ kiểu cũ của nó. Nhờ dấu này mà tiến trình khác
+/// trả lại được nếu tiến trình gửi bị tắt ngang.
+const MARK: PCWSTR = w!("DynamicWindows.Veil");
+
+/// Mượn một cửa sổ mà không để ai thấy: trong suốt hoàn toàn, chuột đi xuyên qua. Khi huỷ thì
+/// thu nhỏ lại hoặc trả về đúng lớp cũ, rồi mới hiện lại.
+struct Veil { hwnd: HWND, folded: bool, wide: bool, above: Option<HWND> }
+
+const HELD: isize = 1 << 40;
+const FOLDED: isize = 1 << 41;
+const WIDE: isize = 1 << 42;
+/// Cửa sổ vốn đã có lớp (Zalo như vậy): độ mờ cũ nằm ở 8 bit từ `ALPHA`, không được gỡ kiểu có lớp.
+const LAYERED: isize = 1 << 43;
+const ALPHA: u32 = 44;
+
+/// Cửa sổ thu nhỏ này khi mở lại thì phóng to hết màn hình.
+unsafe fn wide(h: HWND) -> bool {
+    let mut p = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
+    GetWindowPlacement(h, &mut p).is_ok() && p.flags.contains(WPF_RESTORETOMAXIMIZED)
+}
+
+/// Thu nhỏ lại, giữ cả việc trước đó nó đang phóng to: Windows quên điều này khi mở mà không kích hoạt.
+unsafe fn fold(h: HWND, wide: bool) {
+    let mut p = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
+    let _ = GetWindowPlacement(h, &mut p);
+    p.showCmd = SW_SHOWMINNOACTIVE.0 as u32;
+    if wide { p.flags |= WPF_RESTORETOMAXIMIZED; }
+    let _ = SetWindowPlacement(h, &p);
+    // Chờ hết chuyển động thu nhỏ của Windows, nếu không nó sẽ loé lên.
+    std::thread::sleep(Duration::from_millis(350));
+}
+
+impl Veil {
+    fn new(h: HWND) -> Self {
+        unsafe {
+            let v = Self { hwnd: h, folded: IsIconic(h).as_bool(), wide: wide(h), above: GetWindow(h, GW_HWNDPREV).ok() };
+            // Đang được dùng thì để yên: làm nó biến mất trước mắt còn khó chịu hơn.
+            if GetForegroundWindow() == h { return v; }
+            let old = GetWindowLongPtrW(h, GWL_EXSTYLE);
+            let mut mark = HELD | if v.folded { FOLDED } else { 0 } | if v.wide { WIDE } else { 0 };
+            if old & WS_EX_LAYERED.0 as isize != 0 {
+                let (mut a, mut f) = (255u8, LAYERED_WINDOW_ATTRIBUTES_FLAGS(0));
+                let _ = GetLayeredWindowAttributes(h, None, Some(&mut a), Some(&mut f));
+                mark |= LAYERED | (if f.contains(LWA_ALPHA) { a } else { 255 } as isize) << ALPHA;
+            }
+            if SetPropW(h, MARK, Some(HANDLE(mark as _))).is_ok() {
+                SetWindowLongPtrW(h, GWL_EXSTYLE, old | WS_EX_LAYERED.0 as isize);
+                let _ = SetLayeredWindowAttributes(h, COLORREF(0), 0, LWA_ALPHA);
+            }
+            if v.folded { let _ = ShowWindow(h, SW_SHOWNOACTIVATE); }
+            // Bị che kín thì trang web ngừng cập nhật, nên phải nằm trên cùng.
+            let _ = SetWindowPos(h, Some(HWND_TOP), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            v
+        }
+    }
+}
+
+impl Drop for Veil {
+    fn drop(&mut self) {
+        let h = self.hwnd;
+        unsafe {
+            if GetForegroundWindow() != h {
+                if self.folded {
+                    fold(h, self.wide);
+                } else if let Some(a) = self.above {
+                    let _ = SetWindowPos(h, Some(a), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                }
+            }
+            unveil(h);
+        }
+    }
+}
+
+unsafe fn unveil(h: HWND) {
+    let old = GetPropW(h, MARK);
+    if old.is_invalid() { return; }
+    let old = old.0 as isize;
+    let had = old & LAYERED != 0;
+    let _ = SetLayeredWindowAttributes(h, COLORREF(0), if had { (old >> ALPHA) as u8 } else { 255 }, LWA_ALPHA);
+    if !had {
+        let now = GetWindowLongPtrW(h, GWL_EXSTYLE);
+        SetWindowLongPtrW(h, GWL_EXSTYLE, now & !(WS_EX_LAYERED.0 as isize));
+    }
+    let _ = RemovePropW(h, MARK);
+}
+
+/// Hiện lại mọi cửa sổ còn mang dấu.
+pub fn unveil_all() {
+    unsafe extern "system" fn each(h: HWND, _: LPARAM) -> BOOL {
+        let old = GetPropW(h, MARK).0 as isize;
+        if old & FOLDED != 0 { fold(h, old & WIDE != 0); }
+        unveil(h);
+        true.into()
+    }
+    unsafe { let _ = EnumWindows(Some(each), LPARAM(0)); }
+}
+
+struct Tab { hwnd: HWND, doc: IUIAutomationElement }
+
+/// Cửa sổ chính của Zalo. Khi chạy thử thì là một trang giả trong trình duyệt.
+fn is_zalo(h: HWND, id: &apps::Id, test: bool) -> bool {
+    if test { apps::title(h).contains("DW Zalo Thu") } else { id.exe.ends_with("\\zalo.exe") && apps::title(h) == "Zalo" }
+}
+pub fn zalo_window(test: bool) -> Option<HWND> {
+    apps::windows(&mut HashMap::new()).into_iter().find(|(h, id)| is_zalo(*h, id, test)).map(|w| w.0)
+}
+
+/// Một khung chat đang mở, của trang nào cũng được.
+trait Room {
+    fn hwnd(&self) -> HWND;
+    /// Mở cuộc trò chuyện với đúng người này.
+    fn enter(&mut self, to: &Person) -> Res<()>;
+    /// Cửa sổ trước mặt, người nhận và ô đang gõ đều đúng thì mới được bấm phím.
+    fn safe(&self, to: &Person) -> bool;
+    /// Đặt con trỏ vào ô soạn tin.
+    fn aim(&self);
+    fn empty(&self) -> bool;
+    /// Số thứ đang có quanh ô soạn tin; tăng lên khi có tệp được đính kèm.
+    fn load(&self) -> i32;
+    /// Tin mới nhất của mình, nếu trang cho biết.
+    fn mine(&self) -> Option<String>;
+    fn landed(&self, words: bool, start: i32) -> bool;
+    fn sent(&self, words: bool, start: i32, last: &Option<String>) -> bool;
+}
+
+fn focus(room: &impl Room, to: &Person) -> bool {
+    until(2500, || { room.aim(); std::thread::sleep(Duration::from_millis(60)); room.safe(to).then_some(()) }).is_some()
+}
+
+fn deliver(room: &mut impl Room, on: Site, owner: HWND, to: &Person, items: &[Item]) -> Res<()> {
+    // Mở khung chat có thể đã kéo cửa sổ vô hình lên giữ bàn phím, nên phải nghe từ trước đó.
+    let _ears = Ears::new(room.hwnd())?;
+    room.enter(to)?;
+    if typed() { return Err("Bạn vừa gõ phím nên chưa gửi".into()); }
+    if !room.empty() { return Err("Ô chat đang có tin viết dở nên chưa gửi".into()); }
+    // Tới đây mới cần bàn phím, để mượn trong thời gian ngắn nhất.
+    hands_off()?;
+    let h = room.hwnd();
+    unsafe { let _ = SetForegroundWindow(h); }
+    until(1500, || (unsafe { GetForegroundWindow() } == h).then_some(())).ok_or(format!("Không dùng được cửa sổ {}", on.name()))?;
+    if !focus(room, to) { return Err("Không vào được ô soạn tin".into()); }
+    std::thread::sleep(Duration::from_millis(150));
+    let (start, last) = (room.load(), room.mine());
+    let words = items.iter().all(|i| i.text.is_some());
+
+    shelf::to_clipboard(owner, items).map_err(|_| "Không chép được nội dung")?;
+    hands_off()?;
+    if !room.safe(to) || !room.empty() || typed() { return Err("Bạn vừa gõ phím nên chưa gửi".into()); }
+    keys(&[VK_CONTROL, VK_V]);
+    // Dán xong thật rồi mới gửi: chữ đã vào ô, hoặc tệp đã hiện và không còn thay đổi.
+    let (mut still, mut before, mut gone) = (0, start, false);
+    until(20_000, || {
+        // Có trang gửi tệp ngay khi dán: lúc đó không được nhấn gửi thêm lần nữa.
+        // Cửa sổ đang vô hình: phím người dùng gõ lúc này rơi vào ô chat, tuyệt đối không gửi đi.
+        if typed() { return Some(()); }
+        gone = last.is_some() && room.mine() != last;
+        if gone { return Some(()); }
+        let n = room.load();
+        still = if n == before { still + 1 } else { 0 };
+        before = n;
+        (room.landed(words, start) && (words || still >= 6)).then_some(())
+    }).ok_or("Chưa thấy tệp được đính kèm nên chưa gửi")?;
+    if gone { return Ok(()); }
+    let pasted = format!("Bạn vừa gõ phím nên chưa gửi, xem lại {}", on.name());
+    if typed() { return Err(pasted); }
+
+    if !focus(room, to) { return Err("Đã dán, nhưng cửa sổ vừa đổi nên chưa gửi".into()); }
+    hands_off()?;
+    if !room.safe(to) { return Err("Đã dán, nhưng cửa sổ vừa đổi nên chưa gửi".into()); }
+    if typed() { return Err(pasted); }
+    keys(&[VK_RETURN]);
+    until(12_000, || room.sent(words, start, &last).then_some(())).ok_or(format!("Đã nhấn gửi, hãy xem lại trên {}", on.name()))
+}
+
+impl Web {
+    fn new(test: Option<String>) -> windows::core::Result<Self> {
+        unsafe {
+            let uia: IUIAutomation = CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER)?;
+            if let Ok(u) = uia.cast::<IUIAutomation2>() { let _ = (u.SetConnectionTimeout(2000), u.SetTransactionTimeout(3000)); }
+            Ok(Self { uia, test, owner: shelf::owner()?, veil: RefCell::new(None), tab: RefCell::new(None) })
+        }
+    }
+
+    fn windows(&self) -> Vec<HWND> {
+        apps::windows(&mut HashMap::new()).into_iter()
+            .filter(|(h, id)| BROWSERS.iter().any(|b| id.exe.rsplit('\\').next() == Some(b)) && !is_zalo(*h, id, self.test.is_some())).map(|w| w.0).collect()
+    }
+
+    /// Tiêu đề trang có phải của Messenger không.
+    fn titled(&self, s: &str) -> bool { s.to_lowercase().contains(if self.test.is_some() { "dw chat thu" } else { "messenger" }) }
+
+    fn kind(&self, k: UIA_CONTROLTYPE_ID) -> windows::core::Result<IUIAutomationCondition> {
+        unsafe { self.uia.CreatePropertyCondition(UIA_ControlTypePropertyId, &VARIANT::from(k.0)) }
+    }
+
+    fn doc(&self, h: HWND) -> Option<(IUIAutomationElement, String)> {
+        unsafe {
+            let d = self.uia.ElementFromHandle(h).ok()?.FindFirst(TreeScope_Descendants, &self.kind(UIA_DocumentControlTypeId).ok()?).ok()?;
+            let u = address(&d);
+            (!u.is_empty()).then_some((d, u))
+        }
+    }
+
+    /// Các thẻ trên thanh thẻ của trình duyệt; không đi vào nội dung trang.
+    fn tabs(&self, h: HWND) -> Vec<IUIAutomationElement> {
+        let mut out = Vec::new();
+        unsafe {
+            let (Ok(root), Ok(all)) = (self.uia.ElementFromHandle(h), self.uia.CreateTrueCondition()) else { return out };
+            let mut next = vec![root];
+            for _ in 0..14 {
+                let mut deeper = Vec::new();
+                for e in next {
+                    let Ok(kids) = e.FindAll(TreeScope_Children, &all) else { continue };
+                    for k in list(&kids) {
+                        match k.CurrentControlType() {
+                            Ok(t) if t == UIA_TabItemControlTypeId => out.push(k),
+                            Ok(t) if t == UIA_DocumentControlTypeId => {}
+                            _ => deeper.push(k),
+                        }
+                    }
+                }
+                if !out.is_empty() || deeper.is_empty() || deeper.len() > 400 { break; }
+                next = deeper;
+            }
+        }
+        out
+    }
+
+    fn ready(&self) -> bool {
+        let all = self.windows();
+        all.iter().any(|h| self.titled(&apps::title(*h)))
+            || all.iter().any(|h| self.tabs(*h).iter().any(|t| unsafe { t.CurrentName() }.is_ok_and(|n| self.titled(&n.to_string()))))
+            || all.iter().any(|h| self.doc(*h).is_some_and(|(_, u)| page(&u, self.test.as_deref()).is_some()))
+    }
+
+    /// Tìm trong nội dung đang hiện của các cửa sổ này. Trình duyệt chỉ bật phần trợ năng của
+    /// trang sau khi được hỏi, nên lần đầu phải chờ.
+    fn showing(&self, mut left: Vec<HWND>, ms: u64) -> Option<Tab> {
+        until(ms, || {
+            let mut hit = None;
+            left.retain(|h| match self.doc(*h) {
+                Some((doc, u)) => { if hit.is_none() && page(&u, self.test.as_deref()).is_some() { hit = Some(Tab { hwnd: *h, doc }); } false }
+                None => true,
+            });
+            if left.is_empty() { Some(hit) } else { hit.map(Some) }
+        }).flatten()
+    }
+
+    /// Trang Messenger đang mở. Nếu nằm ở thẻ khuất thì chuyển sang thẻ đó.
+    fn find(&self) -> Option<Tab> {
+        let (sure, rest): (Vec<HWND>, Vec<HWND>) = self.windows().into_iter().partition(|h| self.titled(&apps::title(*h)));
+        if let Some(h) = sure.iter().find(|h| unsafe { !IsIconic(**h).as_bool() }).or(sure.first()) { self.borrow(*h); }
+        if let Some(t) = self.showing(sure, 3000) { return Some(t); }
+        for h in &rest {
+            let tabs = self.tabs(*h);
+            let Some(t) = tabs.iter().find(|t| unsafe { t.CurrentName() }.is_ok_and(|n| self.titled(&n.to_string()))) else { continue };
+            self.borrow(*h);
+            let old = tabs.iter().find(|t| selected(t)).cloned();
+            if !select(t) { continue; }
+            let hit = self.showing(vec![*h], 3000);
+            if hit.is_some() { self.tab.replace(old); return hit; }
+            if let Some(o) = old { select(&o); }
+        }
+        // Đang mở một cuộc trò chuyện thì tiêu đề có thể chỉ là tên người.
+        self.showing(rest, 1500)
+    }
+
+    fn links(&self, t: &Tab) -> Vec<(String, IUIAutomationElement)> {
+        unsafe {
+            let Ok(c) = self.kind(UIA_HyperlinkControlTypeId) else { return Vec::new() };
+            let Ok(q) = self.uia.CreateCacheRequest() else { return Vec::new() };
+            let _ = q.AddProperty(UIA_ValueValuePropertyId);
+            let Ok(all) = t.doc.FindAllBuildCache(TreeScope_Descendants, &c, &q) else { return Vec::new() };
+            list(&all).filter_map(|e| {
+                let u = e.GetCachedPropertyValue(UIA_ValueValuePropertyId).ok().and_then(|v| BSTR::try_from(&v).ok())?.to_string();
+                Some((thread(&u, self.test.as_deref())?, e))
+            }).collect()
+        }
+    }
+
+    fn people(&self) -> Res<Vec<Person>> {
+        let t = self.find().ok_or("Messenger chưa mở trong trình duyệt")?;
+        // Trình duyệt giấu các đoạn chữ con của liên kết khỏi cây thường, chỉ còn ở cây đầy đủ.
+        let (text, raw) = unsafe {
+            self.kind(UIA_TextControlTypeId).and_then(|t| {
+                let q = self.uia.CreateCacheRequest()?;
+                q.AddProperty(UIA_NamePropertyId)?;
+                q.SetTreeFilter(&self.uia.RawViewCondition()?)?;
+                Ok((t, q))
+            }).map_err(|e| e.message())?
+        };
+        until(4000, || {
+            let mut v: Vec<Person> = Vec::new();
+            for (id, e) in self.links(&t) {
+                if v.len() >= MAX_PEOPLE { break; }
+                if v.iter().any(|p| p.id == id) { continue; }
+                let Ok(words) = (unsafe { e.FindAllBuildCache(TreeScope_Descendants, &text, &raw) }) else { continue };
+                let name = list(&words).filter_map(|w| unsafe { w.CachedName() }.ok()).map(|n| n.to_string()).find(|n| is_name(n));
+                if let Some(name) = name { v.push(Person { id, name: name.trim().into(), twin: false }); }
+            }
+            (!v.is_empty()).then_some(v)
+        }).ok_or("Không thấy cuộc trò chuyện nào trên trang".into())
+    }
+
+    /// Ô soạn tin: ô nhập nằm thấp nhất trong trang, phía dưới nửa trang.
+    fn composer(&self, t: &Tab) -> Option<(IUIAutomationElement, RECT)> {
+        unsafe {
+            let page = t.doc.CurrentBoundingRectangle().ok()?;
+            let all = t.doc.FindAll(TreeScope_Descendants, &self.kind(UIA_EditControlTypeId).ok()?).ok()?;
+            list(&all).filter_map(|e| { let r = e.CurrentBoundingRectangle().ok()?; Some((e, r)) })
+                .filter(|(e, r)| r.bottom > r.top && r.top > (page.top + page.bottom) / 2 && e.CurrentIsKeyboardFocusable().is_ok_and(|b| b.as_bool()))
+                .max_by_key(|(_, r)| r.top)
+        }
+    }
+
+    /// Đầu khung chat có ghi đúng tên người đã chọn không.
+    fn headed(&self, t: &Tab, name: &str, below: &RECT) -> bool {
+        unsafe {
+            let Ok(c) = self.uia.CreatePropertyCondition(UIA_NamePropertyId, &VARIANT::from(BSTR::from(name))) else { return false };
+            let Ok(all) = t.doc.FindAll(TreeScope_Descendants, &c) else { return false };
+            // Khung soạn tin có thể hẹp hơn khung chat vì các nút hai bên.
+            let slack = (below.right - below.left) / 3;
+            let ok = list(&all).any(|e| e.CurrentBoundingRectangle().is_ok_and(|r| r.right > r.left && r.bottom <= below.top && r.left >= below.left - slack && r.left < below.right));
+            ok
+        }
+    }
+
+    /// Phần chân khung chat chứa ô soạn tin, nơi ảnh đính kèm hiện ra.
+    fn foot(&self, t: &Tab, c: &IUIAutomationElement) -> Option<IUIAutomationElement> {
+        unsafe {
+            let page = t.doc.CurrentBoundingRectangle().ok()?;
+            let walk = self.uia.ControlViewWalker().ok()?;
+            let mut at = c.clone();
+            for _ in 0..12 {
+                let Ok(up) = walk.GetParentElement(&at) else { break };
+                let Ok(r) = up.CurrentBoundingRectangle() else { break };
+                if (r.bottom - r.top) * 5 > (page.bottom - page.top) * 2 { break; }
+                at = up;
+            }
+            Some(at)
+        }
+    }
+
+    fn attached(&self, foot: &IUIAutomationElement) -> i32 {
+        unsafe {
+            let c = self.kind(UIA_ButtonControlTypeId).and_then(|b| self.uia.CreateOrCondition(&b, &self.kind(UIA_ImageControlTypeId)?));
+            c.and_then(|c| foot.FindAll(TreeScope_Descendants, &c)?.Length()).unwrap_or(0)
+        }
+    }
+
+    /// Dùng ngầm cửa sổ này tới hết yêu cầu.
+    fn borrow(&self, h: HWND) {
+        let mut v = self.veil.borrow_mut();
+        if v.as_ref().is_none_or(|v| v.hwnd != h) { *v = Some(Veil::new(h)); }
+    }
+    /// Trả mọi thứ về như trước yêu cầu.
+    fn settle(&self) {
+        if let Some(t) = self.tab.take() { select(&t); }
+        self.veil.take();
+    }
+
+    fn send(&self, on: Site, to: &Person, items: Vec<Item>) -> Res<()> {
+        let before = unsafe { GetForegroundWindow() };
+        let (hwnd, r) = match on {
+            Site::Messenger => {
+                let tab = self.find().ok_or("Messenger chưa mở trong trình duyệt")?;
+                self.borrow(tab.hwnd);
+                (tab.hwnd, deliver(&mut Messenger { web: self, tab, foot: None }, on, self.owner, to, &items))
+            }
+            Site::Zalo => { let mut z = self.zalo()?; (z.hwnd, deliver(&mut z, on, self.owner, to, &items)) }
+        };
+        // Trả bàn phím về cửa sổ cũ, trừ khi người dùng đã tự chuyển đi nơi khác.
+        // Người dùng vừa gõ phím thì Windows chỉ cho đổi cửa sổ sau một sự kiện của chính mình:
+        // gửi một cử động chuột bằng không.
+        unsafe {
+            if before != hwnd && GetForegroundWindow() == hwnd {
+                SendInput(&[INPUT { r#type: INPUT_MOUSE, ..Default::default() }], size_of::<INPUT>() as i32);
+                let _ = SetForegroundWindow(before);
+            }
+        }
+        until(400, || (unsafe { GetForegroundWindow() } != hwnd || before == hwnd).then_some(()));
+        r
+    }
+
+    /// Phần tử có mã này, kèm sẵn cả cây con. Tìm trong cây đầy đủ vì nhiều vùng bị giấu khỏi cây thường.
+    fn part(&self, root: &IUIAutomationElement, id: &str) -> Option<IUIAutomationElement> {
+        unsafe {
+            let q = self.uia.CreateCacheRequest().ok()?;
+            for p in [UIA_NamePropertyId, UIA_ClassNamePropertyId, UIA_ControlTypePropertyId, UIA_AutomationIdPropertyId] { q.AddProperty(p).ok()?; }
+            q.SetTreeFilter(&self.uia.RawViewCondition().ok()?).ok()?;
+            q.SetTreeScope(TreeScope_Subtree).ok()?;
+            let c = self.uia.CreatePropertyCondition(UIA_AutomationIdPropertyId, &VARIANT::from(BSTR::from(id))).ok()?;
+            root.FindFirstBuildCache(TreeScope_Descendants, &c, &q).ok()
+        }
+    }
+
+    fn zalo(&self) -> Res<Zalo<'_>> {
+        let hwnd = zalo_window(self.test.is_some()).ok_or("Zalo chưa mở")?;
+        self.borrow(hwnd);
+        let found = until(4000, || unsafe {
+            let c = self.uia.CreatePropertyCondition(UIA_AutomationIdPropertyId, &VARIANT::from(BSTR::from("RootWebArea"))).ok()?;
+            let doc = self.uia.ElementFromHandle(hwnd).ok()?.FindFirst(TreeScope_Descendants, &c).ok()?;
+            let z = Zalo { web: self, hwnd, doc };
+            (!z.rows().is_empty()).then_some(z)
+        });
+        found.ok_or("Không thấy danh sách trò chuyện trong Zalo".into())
+    }
+
+    fn callers(&self) -> Res<Vec<Person>> {
+        let rows: Vec<String> = self.zalo()?.rows().into_iter().map(|r| r.0).collect();
+        Ok(rows.iter().take(MAX_PEOPLE).map(|n| Person { id: n.clone(), name: n.clone(), twin: rows.iter().filter(|m| *m == n).count() > 1 }).collect())
+    }
+}
+
+struct Messenger<'a> { web: &'a Web, tab: Tab, foot: Option<IUIAutomationElement> }
+
+impl Messenger<'_> {
+    fn here(&self, to: &Person) -> bool { thread(&address(&self.tab.doc), self.web.test.as_deref()).as_deref() == Some(&to.id) }
+}
+
+impl Room for Messenger<'_> {
+    fn hwnd(&self) -> HWND { self.tab.hwnd }
+    fn enter(&mut self, to: &Person) -> Res<()> {
+        let (w, t) = (self.web, &self.tab);
+        if !self.here(to) {
+            let link = w.links(t).into_iter().find(|(id, _)| *id == to.id).ok_or("Không còn thấy người này trong danh sách")?.1;
+            if !invoke(&link) { return Err("Không mở được cuộc trò chuyện".into()); }
+            until(6000, || self.here(to).then_some(())).ok_or("Không mở được cuộc trò chuyện")?;
+        }
+        // Địa chỉ có thể đổi trước nội dung: chờ tên ở đầu khung chat khớp mới làm tiếp.
+        let c = until(6000, || w.composer(t).filter(|(_, r)| w.headed(t, &to.name, r))).ok_or("Không chắc đúng người nên chưa gửi")?.0;
+        self.foot = w.foot(t, &c);
+        if self.foot.is_none() { Err("Không thấy khung soạn tin".into()) } else { Ok(()) }
+    }
+    fn safe(&self, to: &Person) -> bool {
+        unsafe {
+            if GetForegroundWindow() != self.tab.hwnd || !self.here(to) { return false; }
+            let (Some((c, _)), Ok(f)) = (self.web.composer(&self.tab), self.web.uia.GetFocusedElement()) else { return false };
+            self.web.uia.CompareElements(&c, &f).is_ok_and(|b| b.as_bool())
+        }
+    }
+    fn aim(&self) { if let Some((c, _)) = self.web.composer(&self.tab) { unsafe { let _ = c.SetFocus(); } } }
+    fn empty(&self) -> bool { self.web.composer(&self.tab).is_some_and(|(c, _)| blank(&written(&c))) }
+    fn load(&self) -> i32 { self.foot.as_ref().map_or(0, |f| self.web.attached(f)) }
+    fn mine(&self) -> Option<String> { None }
+    fn landed(&self, words: bool, start: i32) -> bool { if words { !self.empty() } else { self.load() > start } }
+    fn sent(&self, words: bool, start: i32, _: &Option<String>) -> bool { self.empty() && (words || self.load() <= start) }
+}
+
+struct Zalo<'a> { web: &'a Web, hwnd: HWND, doc: IUIAutomationElement }
+
+impl Zalo<'_> {
+    /// Tên và nút của từng dòng đang có trong danh sách trò chuyện.
+    fn rows(&self) -> Vec<(String, IUIAutomationElement)> {
+        let Some(l) = self.web.part(&self.doc, "conversationList") else { return Vec::new() };
+        below(&l, 5, &|e| has_class(e, "conv-item")).into_iter().filter_map(|item| {
+            let label = below(&item, 1, &|e| has_class(e, "truncate") && !has_class(e, "conv-item-body__main")).into_iter().next()?;
+            Some((tidy(&words(&label)), item)).filter(|r| !r.0.is_empty())
+        }).collect()
+    }
+
+    /// Tên ở đầu khung chat, bỏ dòng trạng thái và nhãn phía dưới.
+    fn title(&self) -> String {
+        let Some(t) = self.web.part(&self.doc, "header").and_then(|h| below(&h, 4, &|e| has_class(e, "threadChat__title")).into_iter().next()) else { return String::new() };
+        tidy(&kids(&t).iter().take_while(|k| !has_class(k, "subtitle")).map(words).collect::<String>())
+    }
+}
+
+impl Room for Zalo<'_> {
+    fn hwnd(&self) -> HWND { self.hwnd }
+    fn enter(&mut self, to: &Person) -> Res<()> {
+        let mut same: Vec<_> = self.rows().into_iter().filter(|r| r.0 == to.name).collect();
+        if same.len() > 1 { return Err("Có người trùng tên nên chưa gửi".into()); }
+        let row = same.pop().ok_or("Không còn thấy người này trong danh sách")?.1;
+        if self.title() != to.name {
+            if !invoke(&row) { return Err("Không mở được cuộc trò chuyện".into()); }
+            until(6000, || (self.title() == to.name).then_some(())).ok_or("Không chắc đúng người nên chưa gửi")?;
+            // Đợi phần còn lại của khung chat đổi theo, rồi kiểm tra lại.
+            std::thread::sleep(Duration::from_millis(400));
+        }
+        until(3000, || self.web.part(&self.doc, "richInput")).ok_or("Không thấy khung soạn tin")?;
+        if self.title() == to.name { Ok(()) } else { Err("Không chắc đúng người nên chưa gửi".into()) }
+    }
+    fn safe(&self, to: &Person) -> bool {
+        unsafe {
+            if GetForegroundWindow() != self.hwnd || self.title() != to.name { return false; }
+            let (Ok(mut at), Ok(walk)) = (self.web.uia.GetFocusedElement(), self.web.uia.RawViewWalker()) else { return false };
+            for _ in 0..8 {
+                if at.CurrentAutomationId().is_ok_and(|i| i.to_string() == "richInput") { return true; }
+                let Ok(up) = walk.GetParentElement(&at) else { return false };
+                at = up;
+            }
+            false
+        }
+    }
+    fn aim(&self) { if let Some(i) = self.web.part(&self.doc, "richInput") { unsafe { let _ = i.SetFocus(); } } }
+    fn empty(&self) -> bool { self.web.part(&self.doc, "richInput").is_some_and(|i| has_class(&i, "empty")) }
+    fn load(&self) -> i32 { self.web.part(&self.doc, "chat-box-input-container-id").map_or(0, |b| below(&b, 30, &|_| true).len() as i32) }
+    fn mine(&self) -> Option<String> {
+        let Some(v) = self.web.part(&self.doc, "messageViewScroll") else { return Some(String::new()) };
+        let all = below(&v, 12, &|e| has_class(e, "me") && ident(e).starts_with("message-frame_"));
+        Some(all.last().map(ident).unwrap_or_default())
+    }
+    fn landed(&self, words: bool, start: i32) -> bool { !self.empty() || (!words && self.load() > start) }
+    /// Chỉ báo đã gửi khi thấy tin mới của mình.
+    fn sent(&self, _: bool, _: i32, last: &Option<String>) -> bool { self.empty() && self.mine() != *last }
+}
+
+fn kids(e: &IUIAutomationElement) -> Vec<IUIAutomationElement> { unsafe { e.GetCachedChildren() }.map(|a| list(&a).collect()).unwrap_or_default() }
+fn ident(e: &IUIAutomationElement) -> String { unsafe { e.CachedAutomationId() }.map(|s| s.to_string()).unwrap_or_default() }
+fn has_class(e: &IUIAutomationElement, c: &str) -> bool { unsafe { e.CachedClassName() }.is_ok_and(|s| s.to_string().split_whitespace().any(|k| k == c)) }
+
+/// Các phần tử thoả điều kiện, sâu tối đa `depth` tầng, theo thứ tự trên màn hình.
+fn below(e: &IUIAutomationElement, depth: usize, want: &dyn Fn(&IUIAutomationElement) -> bool) -> Vec<IUIAutomationElement> {
+    if depth == 0 { return Vec::new(); }
+    kids(e).into_iter().flat_map(|k| {
+        let inner = below(&k, depth - 1, want);
+        let hit = want(&k);
+        hit.then_some(k).into_iter().chain(inner).collect::<Vec<_>>()
+    }).collect()
+}
+
+/// Chữ trong một nhánh, ghép theo thứ tự.
+fn words(e: &IUIAutomationElement) -> String {
+    if unsafe { e.CachedControlType() }.is_ok_and(|t| t == UIA_TextControlTypeId) { return unsafe { e.CachedName() }.map(|n| n.to_string()).unwrap_or_default(); }
+    kids(e).iter().map(words).collect()
+}
+
+/// Bỏ các ký tự biểu tượng của phông chữ riêng (khoá, nhóm...) nằm lẫn trong tên.
+fn tidy(s: &str) -> String { s.chars().filter(|c| !('\u{E000}'..='\u{F8FF}').contains(c)).collect::<String>().split_whitespace().collect::<Vec<_>>().join(" ") }
+
+fn invoke(e: &IUIAutomationElement) -> bool {
+    unsafe { e.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId).and_then(|p| p.Invoke()).is_ok() }
+}
+
+fn list(a: &IUIAutomationElementArray) -> impl Iterator<Item = IUIAutomationElement> + '_ {
+    unsafe { (0..a.Length().unwrap_or(0)).filter_map(|i| a.GetElement(i).ok()) }
+}
+
+fn address(d: &IUIAutomationElement) -> String {
+    unsafe { d.GetCurrentPropertyValue(UIA_ValueValuePropertyId).ok().and_then(|v| BSTR::try_from(&v).ok()).map(|b| b.to_string()).unwrap_or_default() }
+}
+
+/// Chữ đang có trong ô soạn tin. Ô trống thì trình duyệt trả về nhãn của ô, nên bỏ nhãn đi.
+fn written(c: &IUIAutomationElement) -> String {
+    let v = address(c);
+    if !blank(&v) { return v; }
+    unsafe {
+        let label = c.CurrentName().map(|n| n.to_string()).unwrap_or_default();
+        let t = c.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId).and_then(|p| p.DocumentRange()?.GetText(400));
+        t.map(|t| t.to_string()).ok().filter(|t| *t != label).unwrap_or_default()
+    }
+}
+
+fn selected(t: &IUIAutomationElement) -> bool {
+    unsafe { t.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId).and_then(|p| p.CurrentIsSelected()).is_ok_and(|b| b.as_bool()) }
+}
+fn select(t: &IUIAutomationElement) -> bool {
+    unsafe { t.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId).and_then(|p| p.Select()).is_ok() }
+}
+
+/// Chờ người dùng nhả các phím bổ trợ và chuột, để phím mình gửi không bị ghép với phím họ đang giữ.
+fn hands_off() -> Res<()> {
+    until(3000, || [VK_CONTROL, VK_SHIFT, VK_MENU, VK_LWIN, VK_RWIN, VK_LBUTTON].iter().all(|k| unsafe { GetAsyncKeyState(k.0 as i32) } >= 0).then_some(()))
+        .ok_or("Đang có phím được giữ nên chưa gửi".into())
+}
+
+/// Đánh dấu phím do chính mình nhấn, để phân biệt với phím của người dùng.
+const OURS: usize = 0x4457_4b59;
+static STRAY: AtomicU64 = AtomicU64::new(0);
+static TARGET: AtomicUsize = AtomicUsize::new(0);
+
+/// Đếm số lần người dùng gõ phím vào cửa sổ đang mượn. Chỉ đếm, không xem là phím gì, và chỉ
+/// nghe trong lúc gửi.
+struct Ears(u32);
+
+impl Ears {
+    fn new(target: HWND) -> Res<Self> {
+        unsafe extern "system" fn heard(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
+            if code >= 0 && matches!(w.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN) && (*(l.0 as *const KBDLLHOOKSTRUCT)).dwExtraInfo != OURS
+                && GetForegroundWindow().0 as usize == TARGET.load(Ordering::Relaxed) {
+                STRAY.fetch_add(1, Ordering::Relaxed);
+            }
+            CallNextHookEx(None, code, w, l)
+        }
+        STRAY.store(0, Ordering::Relaxed);
+        TARGET.store(target.0 as usize, Ordering::Relaxed);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || unsafe {
+            let hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(heard), None, 0);
+            let _ = tx.send(hook.is_ok().then(|| windows::Win32::System::Threading::GetCurrentThreadId()));
+            let Ok(hook) = hook else { return };
+            let mut m = MSG::default();
+            while GetMessageW(&mut m, None, 0, 0).0 > 0 {}
+            let _ = UnhookWindowsHookEx(hook);
+        });
+        rx.recv().ok().flatten().map(Self).ok_or("Không theo dõi được bàn phím nên chưa gửi".into())
+    }
+}
+impl Drop for Ears { fn drop(&mut self) { unsafe { let _ = PostThreadMessageW(self.0, WM_QUIT, WPARAM(0), LPARAM(0)); } } }
+
+fn typed() -> bool { STRAY.load(Ordering::Relaxed) > 0 }
+
+fn keys(k: &[VIRTUAL_KEY]) {
+    let key = |vk: &VIRTUAL_KEY, up| INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki: KEYBDINPUT {
+        wVk: *vk, wScan: unsafe { MapVirtualKeyW(vk.0 as u32, MAPVK_VK_TO_VSC) } as u16, dwFlags: if up { KEYEVENTF_KEYUP } else { KEYBD_EVENT_FLAGS(0) }, dwExtraInfo: OURS, ..Default::default() } } };
+    let all: Vec<INPUT> = k.iter().map(|k| key(k, false)).chain(k.iter().rev().map(|k| key(k, true))).collect();
+    unsafe { SendInput(&all, std::mem::size_of::<INPUT>() as i32); }
+}
+
+/// Lúc bắt đầu yêu cầu đang làm (mili giây), 0 là đang rảnh.
+static BUSY: AtomicU64 = AtomicU64::new(0);
+
+/// Phần chạy trong tiến trình phụ.
+pub fn serve(test: Option<String>) {
+    let begun = Instant::now();
+    unsafe { let _ = CoInitializeEx(None, COINIT_MULTITHREADED); }
+    // Trình duyệt treo thì đừng treo theo: đảo sẽ thấy tiến trình này dừng và báo lại.
+    std::thread::spawn(move || loop {
+        std::thread::sleep(Duration::from_secs(1));
+        let b = BUSY.load(Ordering::Relaxed);
+        if b > 0 && begun.elapsed().as_millis() as u64 > b + 70_000 { unveil_all(); std::process::exit(3); }
+    });
+    let web = Web::new(test);
+    let mut out = BufWriter::new(std::io::stdout().lock());
+    for l in std::io::stdin().lines().map_while(|l| l.ok()) {
+        BUSY.store(begun.elapsed().as_millis() as u64 + 1, Ordering::Relaxed);
+        let mut p = l.split('\t');
+        let g = match (&web, p.next()) {
+            (Err(_), _) => Got::Failed("Windows không cho đọc trình duyệt".into()),
+            (Ok(w), Some("R")) => Got::Ready(w.ready()),
+            (Ok(w), Some("LM")) => w.people().map_or_else(Got::Failed, Got::People),
+            (Ok(w), Some("LZ")) => w.callers().map_or_else(Got::Failed, Got::People),
+            (Ok(w), Some(k @ ("SM" | "SZ"))) => {
+                let on = if k == "SZ" { Site::Zalo } else { Site::Messenger };
+                let to = Person { id: p.next().unwrap_or("").into(), name: unescape(p.next().unwrap_or("")), twin: false };
+                let items: Vec<Item> = p.filter_map(|s| match s.split_at_checked(1)? {
+                    ("T", t) => Some(Item { path: PathBuf::new(), text: Some(unescape(t)) }),
+                    (_, f) => Some(Item { path: f.into(), text: None }),
+                }).collect();
+                if to.id.is_empty() || to.name.is_empty() || items.is_empty() { Got::Failed("Thiếu người nhận".into()) }
+                else { w.send(on, &to, items).map_or_else(Got::Failed, |_| Got::Sent) }
+            }
+            _ => continue,
+        };
+        if let Ok(w) = &web { w.settle(); }
+        BUSY.store(0, Ordering::Relaxed);
+        if write(&mut out, &g).is_err() { break; }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_real_messenger_pages_count() {
+        for (u, id) in [
+            ("https://www.facebook.com/messages/t/1234567890/", "1234567890"),
+            ("https://www.facebook.com/messages/e2ee/t/77?x=1", "77"),
+            ("https://www.messenger.com/t/555/", "555"),
+        ] { assert_eq!(thread(u, None).as_deref(), Some(id), "{u}"); }
+        for u in ["http://www.facebook.com/messages/t/1", "https://evil.com/www.facebook.com/messages/t/1", "https://notfacebook.com/messages/t/1",
+            "https://facebook.com.evil.com/messages/t/1", "https://www.facebook.com/groups/t/1", "https://www.facebook.com/messages/t/", "http://127.0.0.1:81/messages/t/1"] {
+            assert_eq!(thread(u, None), None, "{u}");
+        }
+        assert_eq!(thread("http://127.0.0.1:81/messages/t/1", Some("127.0.0.1:81")).as_deref(), Some("1"));
+        assert_eq!(thread("https://www.facebook.com/messages/t/1", Some("127.0.0.1:81")), None);
+    }
+
+    #[test]
+    fn answers_and_text_survive_the_pipe() {
+        let v = vec![Person { id: "1".into(), name: "Nguyễn Văn A".into(), twin: true }];
+        let mut b = Vec::new();
+        for g in [Got::People(v.clone()), Got::Ready(true), Got::Failed("lỗi".into()), Got::Sent] { write(&mut b, &g).unwrap(); }
+        let mut r = &b[..];
+        assert!(matches!(read_from(&mut r), Some(Got::People(p)) if p == v));
+        assert!(matches!(read_from(&mut r), Some(Got::Ready(true))));
+        assert!(matches!(read_from(&mut r), Some(Got::Failed(e)) if e == "lỗi"));
+        assert!(matches!(read_from(&mut r), Some(Got::Sent)));
+        assert_eq!(unescape(&escape("a\r\nb\tc")), "a\nb\tc");
+    }
+
+    #[test]
+    fn screen_reader_words_are_not_names() {
+        assert!(!is_name("Tin nhắn chưa đọc:") && !is_name("·") && is_name("Lớp 12A1"));
+        assert_eq!(tidy("\u{E123} Nhóm  A\n"), "Nhóm A");
+        assert!(blank("\u{FEFF}\n ") && !blank("chào"));
+    }
+}

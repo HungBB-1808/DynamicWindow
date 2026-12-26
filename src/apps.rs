@@ -1,0 +1,398 @@
+//! Ứng dụng đang mở, ứng dụng đã ghim, danh sách đã cài và biểu tượng của chúng.
+//! Các việc phải hỏi Windows Shell chạy trong một tiến trình phụ, xem `Shell`.
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use crate::helper::{get, get_num, get_text, put, From, Helper};
+use std::io::{BufWriter, Read, Write};
+use windows::core::{Interface, Result, BOOL, HSTRING, PWSTR};
+use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
+use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::Storage::EnhancedStorage::{PKEY_AppUserModel_ID, PKEY_FileDescription};
+use windows::Win32::System::Com::*;
+use windows::Win32::System::Threading::*;
+use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow};
+use windows::Win32::UI::Shell::*;
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+/// Danh tính của một ứng dụng: mã AUMID nếu có, và file chạy (chữ thường).
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct Id { pub aumid: Option<String>, pub exe: String }
+
+impl Id {
+    pub fn same(&self, o: &Self) -> bool {
+        match (&self.aumid, &o.aumid) {
+            (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+            _ => !self.exe.is_empty() && self.exe == o.exe,
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub struct Pin {
+    pub name: String,
+    /// Đưa cho Shell để mở: file .lnk, file .exe hoặc shell:AppsFolder\...
+    pub path: String,
+    pub id: Id,
+}
+
+pub struct Icon { pub w: u32, pub h: u32, pub px: Vec<u8> }
+
+pub enum Ask { Pins(PathBuf), Installed, Icon(String, i32),
+    /// Hình xem trước của nội dung file, trả lời như Icon.
+    Thumb(String, i32),
+    Open(String) }
+pub enum Got {
+    Pins(Vec<Pin>),
+    Installed(Vec<Pin>),
+    Icon(String, Option<String>, Option<Icon>),
+    Opened(bool),
+    /// Tiến trình phụ đã dừng khi còn việc.
+    Gone,
+}
+
+/// Hỏi Windows Shell trong tiến trình phụ: Shell nạp hàng chục MB thư viện và không trả lại,
+/// đôi khi còn kéo theo tiện ích lỗi của phần mềm khác.
+pub struct Shell(Helper<Got>);
+
+impl Shell {
+    pub fn new(hwnd: HWND, msg: u32) -> Self {
+        fn read(r: &mut From) -> Option<Got> { read_got(r) }
+        Self(Helper::new(vec!["--shell".into()], read, hwnd, msg))
+    }
+
+    pub fn ask(&mut self, a: Ask) {
+        self.0.ask(&match a {
+            Ask::Pins(p) => format!("P0\t{}\n", p.display()),
+            Ask::Installed => "L0\t\n".into(),
+            Ask::Icon(p, px) => format!("I{px}\t{p}\n"),
+            Ask::Thumb(p, px) => format!("T{px}\t{p}\n"),
+            Ask::Open(p) => format!("O0\t{p}\n"),
+        });
+    }
+
+    pub fn next(&mut self) -> Option<Got> { self.0.next().map(|g| g.unwrap_or(Got::Gone)) }
+    pub fn idle(&self) -> bool { self.0.idle() }
+    pub fn rest(&mut self) { self.0.rest(); }
+}
+
+fn put_pins(w: &mut impl Write, v: &[Pin]) -> std::io::Result<()> {
+    w.write_all(&(v.len() as u32).to_le_bytes())?;
+    for p in v { for s in [&p.name, &p.path, p.id.aumid.as_ref().unwrap_or(&String::new()), &p.id.exe] { put(w, s.as_bytes())?; } }
+    Ok(())
+}
+
+fn write_got(w: &mut impl Write, g: &Got) -> std::io::Result<()> {
+    match g {
+        Got::Pins(v) => { w.write_all(b"P")?; put_pins(w, v)?; }
+        Got::Installed(v) => { w.write_all(b"L")?; put_pins(w, v)?; }
+        Got::Opened(ok) => w.write_all(&[b'O', *ok as u8])?,
+        Got::Icon(p, n, i) => {
+            w.write_all(b"I")?;
+            put(w, p.as_bytes())?;
+            put(w, n.as_deref().unwrap_or("").as_bytes())?;
+            w.write_all(&i.as_ref().map_or(0, |i| i.w).to_le_bytes())?;
+            put(w, i.as_ref().map_or(&[], |i| &i.px))?;
+        }
+        Got::Gone => {}
+    }
+    w.flush()
+}
+
+fn get_pins(r: &mut impl Read) -> Option<Vec<Pin>> {
+    (0..get_num(r)?).map(|_| {
+        let (name, path, aumid, exe) = (get_text(r)?, get_text(r)?, get_text(r)?, get_text(r)?);
+        Some(Pin { name, path, id: Id { aumid: Some(aumid).filter(|a| !a.is_empty()), exe } })
+    }).collect()
+}
+
+fn read_got(r: &mut impl Read) -> Option<Got> {
+    let mut tag = [0];
+    r.read_exact(&mut tag).ok()?;
+    Some(match tag[0] {
+        b'P' => Got::Pins(get_pins(r)?),
+        b'L' => Got::Installed(get_pins(r)?),
+        b'O' => { r.read_exact(&mut tag).ok()?; Got::Opened(tag[0] != 0) }
+        b'I' => {
+            let (path, name, w, px) = (get_text(r)?, get_text(r)?, get_num(r)?, get(r)?);
+            let h = if w > 0 { px.len() as u32 / 4 / w } else { 0 };
+            Got::Icon(path, Some(name).filter(|n| !n.is_empty()), (w > 0 && h > 0 && px.len() as u32 == w * h * 4).then_some(Icon { w, h, px }))
+        }
+        _ => return None,
+    })
+}
+
+/// Phần chạy trong tiến trình phụ: đọc từng dòng yêu cầu cho tới khi đường vào đóng.
+pub fn serve() {
+    unsafe { let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE); }
+    let mut out = BufWriter::new(std::io::stdout().lock());
+    for l in std::io::stdin().lines().map_while(|l| l.ok()) {
+        let Some((head, arg)) = l.split_once('\t') else { continue };
+        let g = unsafe {
+            match head.as_bytes()[0] {
+                b'P' => Got::Pins(pins(Path::new(arg))),
+                b'L' => Got::Installed(installed().unwrap_or_default()),
+                b'O' => Got::Opened(launch(arg)),
+                k => Got::Icon(arg.into(), name(arg), icon(arg, head[1..].parse().unwrap_or(48), if k == b'T' { SIIGBF_RESIZETOFIT } else { SIIGBF_ICONONLY }).ok()),
+            }
+        };
+        if write_got(&mut out, &g).is_err() { break; }
+    }
+}
+
+unsafe fn take(p: PWSTR) -> String {
+    let s = p.to_string().unwrap_or_default();
+    CoTaskMemFree(Some(p.0.cast()));
+    s
+}
+
+unsafe fn aumid(store: &IPropertyStore) -> Option<String> {
+    let v = store.GetValue(&PKEY_AppUserModel_ID).ok()?;
+    Some(v.to_string()).filter(|s| !s.is_empty())
+}
+
+/// Tên để hiện: với file chạy, dùng phần mô tả thay vì tên file.
+unsafe fn name(path: &str) -> Option<String> {
+    let item: IShellItem2 = SHCreateItemFromParsingName(&HSTRING::from(path), None).ok()?;
+    if path.ends_with(".exe") {
+        if let Ok(s) = item.GetString(&PKEY_FileDescription) { return Some(take(s)).filter(|s| !s.trim().is_empty()); }
+    }
+    Some(take(item.GetDisplayName(SIGDN_NORMALDISPLAY).ok()?))
+}
+
+unsafe fn icon(path: &str, px: i32, how: SIIGBF) -> Result<Icon> {
+    let item: IShellItemImageFactory = SHCreateItemFromParsingName(&HSTRING::from(path), None)?;
+    let bmp = item.GetImage(SIZE { cx: px, cy: px }, how)?;
+    let mut b = BITMAP::default();
+    GetObjectW(bmp.into(), std::mem::size_of::<BITMAP>() as i32, Some((&raw mut b).cast()));
+    let (w, h) = (b.bmWidth, b.bmHeight.abs());
+    let mut out = vec![0u8; (w * h * 4) as usize];
+    let mut bi = BITMAPINFO { bmiHeader: BITMAPINFOHEADER {
+        biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32, biWidth: w, biHeight: -h, biPlanes: 1, biBitCount: 32, ..Default::default()
+    }, ..Default::default() };
+    let dc = GetDC(None);
+    GetDIBits(dc, bmp, 0, h as u32, Some(out.as_mut_ptr().cast()), &mut bi, DIB_RGB_COLORS);
+    ReleaseDC(None, dc);
+    let _ = DeleteObject(bmp.into());
+    // Biểu tượng kiểu cũ không có kênh trong suốt.
+    if out.chunks_exact(4).all(|p| p[3] == 0) { out.chunks_exact_mut(4).for_each(|p| p[3] = 255); }
+    // Bảo đảm màu đã nhân alpha, nếu không viền sẽ bị sáng.
+    if out.chunks_exact(4).any(|p| p[..3].iter().any(|c| *c > p[3])) {
+        for p in out.chunks_exact_mut(4) { let a = p[3] as u32; for c in &mut p[..3] { *c = (*c as u32 * a / 255) as u8; } }
+    }
+    Ok(Icon { w: w as u32, h: h as u32, px: out })
+}
+
+/// Danh sách riêng nếu người dùng đã sửa trên thanh này, nếu chưa thì theo taskbar.
+unsafe fn pins(file: &Path) -> Vec<Pin> {
+    if let Ok(t) = std::fs::read_to_string(file) { return t.lines().filter(|l| !l.trim().is_empty()).filter_map(|l| pin(l.trim())).collect(); }
+    let Some(base) = std::env::var_os("APPDATA") else { return Vec::new() };
+    let dir = PathBuf::from(base).join("Microsoft\\Internet Explorer\\Quick Launch\\User Pinned\\TaskBar");
+    let mut links: Vec<(usize, PathBuf)> = std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("lnk"))).map(|p| (0, p)).collect();
+    let order = taskbar_order();
+    for (at, p) in &mut links {
+        let name: Vec<u8> = p.file_name().unwrap_or_default().to_string_lossy().encode_utf16().flat_map(u16::to_le_bytes).collect();
+        *at = order.windows(name.len().max(1)).position(|w| w == name).unwrap_or(usize::MAX);
+    }
+    links.sort();
+    links.into_iter().filter_map(|(_, p)| pin(&p.to_string_lossy())).collect()
+}
+
+/// Dữ liệu nhị phân Explorer dùng để nhớ thứ tự ghim; tên các file .lnk nằm trong đó theo thứ tự.
+unsafe fn taskbar_order() -> Vec<u8> {
+    use windows::core::w;
+    use windows::Win32::System::Registry::*;
+    let key = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Taskband");
+    let mut n = 0;
+    let _ = RegGetValueW(HKEY_CURRENT_USER, key, w!("Favorites"), RRF_RT_REG_BINARY, None, None, Some(&mut n));
+    let mut v = vec![0u8; n as usize];
+    if n > 0 && RegGetValueW(HKEY_CURRENT_USER, key, w!("Favorites"), RRF_RT_REG_BINARY, None, Some(v.as_mut_ptr().cast()), Some(&mut n)) != ERROR_SUCCESS { v.clear(); }
+    v
+}
+
+unsafe fn pin(path: &str) -> Option<Pin> {
+    let item: IShellItem = SHCreateItemFromParsingName(&HSTRING::from(path), None).ok()?;
+    let name = take(item.GetDisplayName(SIGDN_NORMALDISPLAY).ok()?);
+    let name = name.strip_suffix(".lnk").or(name.strip_suffix(".exe")).unwrap_or(&name).to_string();
+    let mut id = Id::default();
+    if let Some(a) = path.strip_prefix("shell:AppsFolder\\") {
+        id.aumid = Some(a.into());
+    } else if path.to_lowercase().ends_with(".lnk") {
+        let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
+        link.cast::<IPersistFile>().ok()?.Load(&HSTRING::from(path), STGM_READ).ok()?;
+        id.aumid = link.cast::<IPropertyStore>().ok().and_then(|s| aumid(&s));
+        let mut b = [0u16; 1024];
+        if link.GetPath(&mut b, std::ptr::null_mut(), 0).is_ok() {
+            id.exe = String::from_utf16_lossy(&b[..b.iter().position(|c| *c == 0).unwrap_or(0)]).to_lowercase();
+        }
+    } else {
+        id.exe = path.to_lowercase();
+    }
+    if id.exe.is_empty() && id.aumid.as_deref() == Some(EXPLORER) { id.exe = explorer(); }
+    Some(Pin { name, path: path.into(), id })
+}
+
+const EXPLORER: &str = "Microsoft.Windows.Explorer";
+
+fn explorer() -> String { format!("{}\\explorer.exe", std::env::var("WINDIR").unwrap_or("C:\\Windows".into())).to_lowercase() }
+
+/// Mọi thứ có trong menu Start.
+unsafe fn installed() -> Result<Vec<Pin>> {
+    let folder: IShellItem = SHCreateItemFromParsingName(windows::core::w!("shell:AppsFolder"), None)?;
+    let list: IEnumShellItems = folder.BindToHandler(None, &BHID_EnumItems)?;
+    let mut v = Vec::new();
+    loop {
+        let mut one = [None];
+        let mut n = 0;
+        if list.Next(&mut one, Some(&mut n)).is_err() || n == 0 { break; }
+        let Some(i) = one[0].take() else { break };
+        let (Ok(name), Ok(id)) = (i.GetDisplayName(SIGDN_NORMALDISPLAY), i.GetDisplayName(SIGDN_PARENTRELATIVEPARSING)) else { continue };
+        let (name, id) = (take(name), take(id));
+        if !worth_listing(&name, &id) { continue; }
+        v.push(Pin { name, path: format!("shell:AppsFolder\\{id}"), id: Id { aumid: Some(id), exe: String::new() } });
+    }
+    Ok(v)
+}
+
+/// Bỏ các lối tắt gỡ cài đặt, tài liệu và trang web lẫn trong menu Start.
+fn worth_listing(name: &str, id: &str) -> bool {
+    let (n, id) = (name.to_lowercase(), id.to_lowercase());
+    !(id.starts_with("http") || n.starts_with("uninstall") || n.starts_with("gỡ cài") || n.contains("readme")
+        || [".url", ".txt", ".chm", ".html", ".htm", ".pdf"].iter().any(|e| id.ends_with(e)))
+}
+
+fn launch(path: &str) -> bool {
+    let p = HSTRING::from(path);
+    let mut i = SHELLEXECUTEINFOW {
+        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32, fMask: SEE_MASK_NOASYNC,
+        lpFile: windows::core::PCWSTR(p.as_ptr()), nShow: SW_SHOWNORMAL.0, ..Default::default()
+    };
+    unsafe { ShellExecuteExW(&mut i).is_ok() }
+}
+
+/// Các cửa sổ mà taskbar sẽ hiện, cửa sổ dùng gần nhất đứng đầu.
+pub fn windows(known: &mut HashMap<isize, Id>) -> Vec<(HWND, Id)> {
+    unsafe extern "system" fn each(h: HWND, out: LPARAM) -> BOOL {
+        if eligible(h) { (*(out.0 as *mut Vec<HWND>)).push(h); }
+        BOOL(1)
+    }
+    let mut v: Vec<HWND> = Vec::new();
+    unsafe { let _ = EnumWindows(Some(each), LPARAM(&raw mut v as isize)); }
+    known.retain(|k, _| v.iter().any(|h| h.0 as isize == *k));
+    v.into_iter().map(|h| (h, known.entry(h.0 as isize).or_insert_with(|| unsafe { identify(h) }).clone())).collect()
+}
+
+unsafe fn eligible(h: HWND) -> bool {
+    if !IsWindowVisible(h).as_bool() || GetWindowTextLengthW(h) == 0 { return false; }
+    let ex = WINDOW_EX_STYLE(GetWindowLongW(h, GWL_EXSTYLE) as u32);
+    if !ex.contains(WS_EX_APPWINDOW) {
+        if ex.contains(WS_EX_TOOLWINDOW) || ex.contains(WS_EX_NOACTIVATE) { return false; }
+        if GetWindow(h, GW_OWNER).is_ok_and(|o| !o.is_invalid()) { return false; }
+    }
+    let mut cloaked = 0u32;
+    let _ = DwmGetWindowAttribute(h, DWMWA_CLOAKED, (&raw mut cloaked).cast(), 4);
+    cloaked == 0
+}
+
+unsafe fn identify(h: HWND) -> Id {
+    let aumid = SHGetPropertyStoreForWindow::<IPropertyStore>(h).ok().and_then(|s| aumid(&s));
+    let mut pid = 0;
+    GetWindowThreadProcessId(h, Some(&mut pid));
+    let mut exe = String::new();
+    if let Ok(p) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
+        let (mut b, mut n) = ([0u16; 1024], 1024);
+        if QueryFullProcessImageNameW(p, PROCESS_NAME_WIN32, PWSTR(b.as_mut_ptr()), &mut n).is_ok() {
+            exe = String::from_utf16_lossy(&b[..n as usize]).to_lowercase();
+        }
+        let _ = CloseHandle(p);
+    }
+    // Cửa sổ thư mục không tự khai mã, nên gán đúng mã của biểu tượng ghim.
+    let aumid = aumid.or_else(|| (exe == explorer()).then(|| EXPLORER.into()));
+    Id { aumid, exe }
+}
+
+pub fn title(h: HWND) -> String {
+    let mut b = [0u16; 256];
+    let n = unsafe { GetWindowTextW(h, &mut b) };
+    String::from_utf16_lossy(&b[..n.max(0) as usize])
+}
+
+/// Bỏ dấu và viết thường, để gõ "may tinh" cũng ra "Máy tính".
+pub fn fold(s: &str) -> String {
+    use windows::Win32::Globalization::{FoldStringW, MAP_COMPOSITE};
+    let src: Vec<u16> = s.to_lowercase().encode_utf16().collect();
+    if src.is_empty() { return String::new(); }
+    let mut out = vec![0u16; src.len() * 4 + 8];
+    let n = unsafe { FoldStringW(MAP_COMPOSITE, &src, Some(&mut out)) };
+    String::from_utf16_lossy(&out[..n.max(0) as usize]).chars().filter(|c| !('\u{300}'..='\u{36f}').contains(c)).map(|c| if c == 'đ' { 'd' } else { c }).collect()
+}
+
+/// Tên gọi tiếng Việt của các ứng dụng có sẵn, cho Windows chạy bằng tiếng Anh.
+const ALIASES: [(&str, &str); 24] = [
+    ("calculator", "may tinh"), ("camera", "may anh"), ("clock", "dong ho bao thuc"), ("calendar", "lich"),
+    ("file explorer", "thu muc quan ly tep"), ("settings", "cai dat"), ("photos", "anh hinh anh"), ("paint", "ve tranh"),
+    ("notepad", "ghi chu so tay"), ("sticky notes", "ghi chu dan"), ("snipping tool", "chup man hinh"), ("weather", "thoi tiet"),
+    ("maps", "ban do"), ("mail", "thu dien tu"), ("microsoft store", "cua hang ung dung"), ("task manager", "quan ly tac vu"),
+    ("control panel", "bang dieu khien"), ("voice recorder", "ghi am"), ("sound recorder", "ghi am"), ("media player", "nghe nhac xem phim"),
+    ("magnifier", "kinh lup"), ("remote desktop connection", "dieu khien tu xa"), ("windows security", "bao mat diet virus"), ("character map", "ky tu dac biet"),
+];
+
+pub fn alias(name: &str) -> &'static str { ALIASES.iter().find(|a| a.0 == name).map_or("", |a| a.1) }
+
+/// Điểm khớp giữa tên ứng dụng và chữ đang gõ (cả hai đã bỏ dấu); None là không khớp.
+pub fn score(name: &str, q: &str) -> Option<i32> {
+    if q.is_empty() { return Some(0); }
+    if name.starts_with(q) { return Some(100); }
+    let words: Vec<&str> = name.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
+    if words.iter().any(|w| w.starts_with(q)) { return Some(80); }
+    // Chữ cái đầu: "vsc" ra "Visual Studio Code".
+    let first: String = words.iter().filter_map(|w| w.chars().next()).collect();
+    if q.len() > 1 && first.starts_with(q) { return Some(70); }
+    if name.contains(q) { return Some(50); }
+    let mut rest = name.chars();
+    (q.len() > 2 && q.chars().filter(|c| *c != ' ').all(|c| rest.any(|n| n == c))).then_some(20)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn search_ignores_accents_and_understands_initials() {
+        assert_eq!(fold("Máy Tính Đẹp"), "may tinh dep");
+        let s = |n: &str, q: &str| score(&fold(n), &fold(q));
+        assert!(s("Visual Studio Code", "vsc") > s("Visual Studio Code", "ode"));
+        assert!(s("Máy tính", "may") > s("Xem máy", "may"));
+        assert_eq!(s("Paint", "zalo"), None);
+        assert_eq!(score(alias("calculator"), &fold("Máy tính")), Some(100));
+    }
+
+    #[test]
+    fn web_apps_stay_apart_from_their_browser() {
+        let id = |a: Option<&str>, e: &str| Id { aumid: a.map(Into::into), exe: e.into() };
+        assert!(id(Some("MSEdge"), "msedge.exe").same(&id(Some("msedge"), "")));
+        assert!(!id(Some("MSEdge"), "msedge.exe").same(&id(Some("MSEdge._crx_1"), "msedge.exe")));
+        assert!(id(None, "code.exe").same(&id(Some("x"), "code.exe")));
+        assert!(!id(None, "").same(&id(None, "")));
+    }
+
+    #[test]
+    fn helper_messages_survive_the_pipe() {
+        let pin = Pin { name: "Máy tính".into(), path: "a.lnk".into(), id: Id { aumid: None, exe: "a.exe".into() } };
+        let mut b = Vec::new();
+        write_got(&mut b, &Got::Pins(vec![pin.clone()])).unwrap();
+        write_got(&mut b, &Got::Icon("x".into(), None, Some(Icon { w: 2, h: 1, px: vec![7; 8] }))).unwrap();
+        write_got(&mut b, &Got::Opened(true)).unwrap();
+        let mut r = &b[..];
+        assert!(matches!(read_got(&mut r), Some(Got::Pins(v)) if v == [pin]));
+        assert!(matches!(read_got(&mut r), Some(Got::Icon(p, None, Some(i))) if p == "x" && (i.w, i.h, i.px.len()) == (2, 1, 8)));
+        assert!(matches!(read_got(&mut r), Some(Got::Opened(true))));
+        assert!(read_got(&mut r).is_none());
+    }
+
+    #[test]
+    fn hides_clutter() {
+        assert!(!worth_listing("Uninstall X", "x") && !worth_listing("Trang chủ", "https://a.b") && worth_listing("Zalo", "com.vng.zalo"));
+    }
+}

@@ -1,5 +1,5 @@
 //! Cửa sổ cài đặt. Chỉ tồn tại khi đang mở, và vẽ chung thiết bị đồ hoạ với đảo.
-use crate::config::{Align, Config, Glass, MAX_GAP, SIZES};
+use crate::config::{Align, Config, Dock, Glass, MAX_GAP, SIZES};
 use crate::gpu::{Font, Gpu, Painter, Surface};
 use crate::spring::Spring;
 use crate::ui::R;
@@ -17,13 +17,13 @@ use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 const W: f32 = 780.0;
-const H: f32 = 474.0;
+const H: f32 = 522.0;
 const EDGE: f32 = 24.0;
 const COL: f32 = (W - EDGE * 2.0 - 16.0) / 2.0;
 const ROW: f32 = 48.0;
 const HEAD: f32 = 34.0;
 const TOP: f32 = 14.0;
-const SYSTEM: f32 = TOP + HEAD + ROW * 5.0 + 12.0;
+const SYSTEM: f32 = TOP + HEAD + ROW * 6.0 + 12.0;
 const STYLE: WINDOW_STYLE = WINDOW_STYLE(WS_CAPTION.0 | WS_SYSMENU.0 | WS_MINIMIZEBOX.0);
 
 pub enum Ev { Move(i32, i32), Leave, Click(i32, i32), Key(u16), Dpi(RECT), Paint, Close }
@@ -54,7 +54,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
-pub enum Item { Glass, Size, Align, Gap, Monitor, Music, Levels, Timer, Battery, Fullscreen, Autostart, Log, Reset }
+pub enum Item { Glass, Dock, Size, Align, Gap, Monitor, Music, Levels, Timer, Battery, Fullscreen, Droplet, Autostart, Log, Reset }
 
 #[derive(Clone, PartialEq, Debug)]
 enum Kind {
@@ -82,7 +82,9 @@ fn rows(c: &Config, f: &Facts) -> Vec<Row> {
     let align = match c.align { Align::Left => 0, Align::Center => 1, Align::Right => 2 };
     let size = SIZES.iter().position(|s| *s == c.size).unwrap_or(1);
     let monitor = f.monitors.iter().find(|m| m.0 == c.monitor).map_or("Đang không kết nối", |m| m.1.as_str());
+    let dock = match c.dock { Dock::Off => 0, Dock::Show => 1, Dock::Hide => 2 };
     let left = [
+        (Item::Dock, "Thanh ứng dụng", Choice(&["Tắt", "Luôn hiện", "Tự ẩn"], dock)),
         (Item::Glass, "Kiểu kính", Choice(&["Tự động", "Lỏng", "Mờ"], glass)),
         (Item::Size, "Kích thước", Choice(&["Nhỏ", "Vừa", "Lớn", "Rất lớn"], size)),
         (Item::Align, "Vị trí", Choice(&["Trái", "Giữa", "Phải"], align)),
@@ -95,6 +97,7 @@ fn rows(c: &Config, f: &Facts) -> Vec<Row> {
         (Item::Timer, "Hẹn giờ", Toggle(c.timer)),
         (Item::Battery, "Pin", Toggle(c.battery)),
         (Item::Fullscreen, "Tự ẩn khi có ứng dụng toàn màn hình", Toggle(c.fullscreen)),
+        (Item::Droplet, "Kéo đảo lên thành giọt nước", Toggle(c.droplet)),
     ];
     let system = [
         (Item::Autostart, "Tự chạy cùng Windows", Toggle(f.autostart)),
@@ -138,6 +141,7 @@ fn act(item: Item, part: usize, c: &Config, f: &Facts) -> Option<Action> {
     let mut n = c.clone();
     match item {
         Item::Glass => n.glass = [Glass::Auto, Glass::Liquid, Glass::Frosted][part],
+        Item::Dock => n.dock = [Dock::Off, Dock::Show, Dock::Hide][part],
         Item::Size => n.size = SIZES[part],
         Item::Align => n.align = [Align::Left, Align::Center, Align::Right][part],
         Item::Gap => n.gap = if part == 0 { c.gap.saturating_sub(2) } else { (c.gap + 2).min(MAX_GAP) },
@@ -151,6 +155,7 @@ fn act(item: Item, part: usize, c: &Config, f: &Facts) -> Option<Action> {
         Item::Timer => n.timer ^= true,
         Item::Battery => n.battery ^= true,
         Item::Fullscreen => n.fullscreen ^= true,
+        Item::Droplet => n.droplet ^= true,
         Item::Autostart => return Some(Action::Autostart(!f.autostart)),
         Item::Log => return Some(Action::OpenLog),
         Item::Reset => n = Config::default(),
@@ -316,7 +321,7 @@ impl Window {
 
     fn paint(&self, g: &Painter, p: &Palette, rows: &[Row]) {
         g.from_left();
-        for (x, y, n, title) in [(EDGE, TOP, 5.0, "Giao diện"), (EDGE + COL + 16.0, TOP, 5.0, "Hiện trên đảo"), (EDGE, SYSTEM, 1.0, "Hệ thống"), (EDGE + COL + 16.0, SYSTEM, 1.0, "")] {
+        for (x, y, n, title) in [(EDGE, TOP, 6.0, "Giao diện"), (EDGE + COL + 16.0, TOP, 6.0, "Hiện trên đảo"), (EDGE, SYSTEM, 1.0, "Hệ thống"), (EDGE + COL + 16.0, SYSTEM, 1.0, "")] {
             g.text(title, Font::BodyBold, R { x: x + 4.0, y, w: COL, h: HEAD - 4.0 }, p.text, 0.95);
             g.rrect(R { x, y: y + HEAD, w: COL, h: n * ROW }, 10.0, p.card.0, p.card.1);
         }

@@ -9,7 +9,8 @@ cbuffer Params : register(b0) {
     float  scale;      // DPI / 96
     float  frostTint;  // độ đậm lớp phủ khi dùng kính mờ
     float  open;       // 0 thu gọn, 1 mở rộng
-    float  pad;
+    float  drop;       // 0 viên thuốc, 1 giọt nước dính vào mép trên màn hình
+    float  clipUp;     // chỉ dùng ở phía CPU
 };
 Texture2D    desktop : register(t0);
 SamplerState smp     : register(s0);
@@ -22,6 +23,32 @@ float4 vs(uint id : SV_VertexID) : SV_Position {
 float sdBox(float2 p, float2 b, float r) {
     float2 q = abs(p) - b + r;
     return length(max(q, 0)) + min(max(q.x, q.y), 0) - r;
+}
+
+// Giọt nước: hai hình tròn to nhỏ nối bằng tiếp tuyến, tức một tam giác ngược bo mềm.
+float sdTear(float2 q) {
+    float r1 = halfSize.x * 0.62, r2 = halfSize.y * 0.62, len = max(halfSize.y * 2 - r2, 1);
+    q.x = abs(q.x);
+    float b = clamp((r1 - r2) / len, -0.95, 0.95), a = sqrt(1 - b * b);
+    float k = dot(q, float2(-b, a));
+    if (k < 0) return length(q) - r1;
+    if (k > a * len) return length(q - float2(0, len)) - r2;
+    return dot(q, float2(a, b)) - r1;
+}
+
+float smin(float a, float b, float k) {
+    float h = max(k - abs(a - b), 0) / k;
+    return min(a, b) - h * h * k * 0.25;
+}
+
+// Khoảng cách tới thân đảo. `edge`: cho mép trên màn hình hút giọt nước, tạo hai vai cong.
+float body_(float2 p, bool edge) {
+    float d = sdBox(p, halfSize, radius);
+    if (drop <= 0.001) return d;
+    float2 q = float2(p.x, p.y + center.y);
+    float t = sdTear(q);
+    if (edge) t = smin(t, q.y, 20 * scale);
+    return lerp(d, t, drop);
 }
 
 // Hướng ra ngoài của mép gần nhất.
@@ -50,17 +77,23 @@ float3 blurred(float2 pos, float2 shift, float spread, float r) {
 
 float4 ps(float4 sv : SV_Position) : SV_Target {
     float2 p = sv.xy - center;
-    float d = sdBox(p, halfSize, radius);
+    float d = body_(p, true);
     float cover = saturate(0.5 - d);
 
     float sigma = lerp(5, 13, open) * scale;
-    float ds = max(sdBox(p - float2(0, lerp(2, 7, open) * scale), halfSize, radius), 0);
+    float ds = max(body_(p - float2(0, lerp(2, 7, open) * scale), false), 0);
     float shadow = lerp(0.22, 0.34, open) * exp(-ds * ds / (2 * sigma * sigma));
     if (cover <= 0) return float4(0, 0, 0, shadow);
 
     float2 n = edgeNormal(p, halfSize, radius);
+    [branch] if (drop > 0.001) {
+        float2 g = float2(body_(p + float2(0.7, 0), true) - body_(p - float2(0.7, 0), true),
+                          body_(p + float2(0, 0.7), true) - body_(p - float2(0, 0.7), true));
+        n = g / max(length(g), 1e-4);
+    }
     const float3 ink = float3(0.045, 0.05, 0.065);
-    float4 body = float4(ink * frostTint, frostTint);
+    float tone = lerp(frostTint, 0.88, drop);
+    float4 body = float4(ink * tone, tone);
 
     [branch] if (liquid > 0.001) {
         // Mép kính vát cong: càng sát mép, tia sáng càng bị kéo về tâm.

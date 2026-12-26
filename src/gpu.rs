@@ -33,11 +33,17 @@ pub struct Params {
     pub scale: f32,
     pub frost_tint: f32,
     pub open: f32,
-    pub pad: f32,
+    /// 0 viên thuốc, 1 giọt nước.
+    pub drop: f32,
+    /// Cho nội dung vẽ tràn ra ngoài thân kính (trừ phía dưới) bao nhiêu pixel.
+    pub bleed: f32,
+    pub _pad: [f32; 3],
 }
 
 #[derive(Clone, Copy, PartialEq)]
-pub enum Font { Small, SmallRight, Big, Title, Body, BodyBold, BodyRight, Chip, Icon, IconSmall, IconBig, Mid, IconTiny }
+pub enum Font { Small, SmallRight, Big, Title, Body, BodyBold, BodyRight, Chip, Icon, IconSmall, IconBig, Mid, IconTiny, Tiny }
+
+pub type Bitmap = ID2D1Bitmap1;
 
 pub struct Gpu {
     pub dev: ID3D11Device,
@@ -51,6 +57,7 @@ pub struct Gpu {
     d2d: ID2D1DeviceContext,
     brush: ID2D1SolidColorBrush,
     fonts: Vec<IDWriteTextFormat>,
+    write: IDWriteFactory,
     /// Ảnh bìa đã đưa lên GPU, kèm dữ liệu gốc để biết khi nào đổi.
     art: RefCell<Option<(Arc<Vec<u8>>, ID2D1BitmapBrush)>>,
     round: ID2D1StrokeStyle,
@@ -63,7 +70,7 @@ pub struct Surface {
     pub waitable: HANDLE,
     /// Lớp kính mờ của Windows nằm dưới lớp tự vẽ, và khung cắt của nó.
     frost: Option<(SpriteVisual, RectangleClip)>,
-    size: (u32, u32),
+    pub size: (u32, u32),
     // Giữ sống trong suốt thời gian cửa sổ tồn tại.
     _target: DesktopWindowTarget,
 }
@@ -130,14 +137,15 @@ impl Gpu {
             let d2d = d2d_factory.CreateDevice(&dxgi)?.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)?;
             d2d.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
             let brush = d2d.CreateSolidColorBrush(&D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 1.0 }, None)?;
-            let fonts = fonts()?;
+            let write: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
+            let fonts = fonts(&write)?;
             let round = d2d_factory.cast::<ID2D1Factory>()?.CreateStrokeStyle(&D2D1_STROKE_STYLE_PROPERTIES {
                 startCap: D2D1_CAP_STYLE_ROUND, endCap: D2D1_CAP_STYLE_ROUND, dashCap: D2D1_CAP_STYLE_ROUND, ..Default::default()
             }, None)?;
 
             Ok(Self {
                 dev, ctx, output, factory, vs: vs.unwrap(), ps: ps.unwrap(), cbuf: cbuf.unwrap(), sampler: sampler.unwrap(),
-                d2d, brush, fonts, art: RefCell::new(None), round, compositor: Compositor::new()?,
+                d2d, brush, fonts, write, art: RefCell::new(None), round, compositor: Compositor::new()?,
             })
         }
     }
@@ -209,25 +217,30 @@ impl Gpu {
         unsafe {
             self.ctx.ClearState();
             self.ctx.Flush();
+            if let Ok(d) = self.d2d.GetDevice() { d.ClearResources(0); }
             if let Ok(d) = self.dev.cast::<IDXGIDevice3>() { d.Trim(); }
         }
     }
 
     pub fn draw(&self, s: &Surface, p: &Params, bg: Option<&Capture>, snap: Option<&std::path::Path>, ui: impl FnOnce(&Painter)) -> Result<()> {
         unsafe {
-            let (l, t) = (p.center[0] - p.half[0], p.center[1] - p.half[1]);
-            let (r, b) = (p.center[0] + p.half[0], p.center[1] + p.half[1]);
+            let (t, b) = (p.center[1] - p.half[1], p.center[1] + p.half[1]);
             if let Some((frost, c)) = &s.frost {
             // Thụt nửa pixel để lớp mờ không lòi ra ngoài viền.
-            c.SetLeft(l + 0.5)?;
             c.SetTop(t + 0.5)?;
-            c.SetRight(r - 0.5)?;
             c.SetBottom(b - 0.5)?;
             let rad = Vector2 { X: p.radius, Y: p.radius };
+            // Lớp mờ chỉ cắt được theo hình chữ nhật bo góc: với giọt nước, cho nó thu
+            // thành nửa hình bầu dục nằm gọn bên trong.
+            let mix = |a: f32, b: f32| a + (b - a) * p.drop;
+            let inner = mix(p.half[0], p.half[0] * 0.5);
+            c.SetLeft(p.center[0] - inner + 0.5)?;
+            c.SetRight(p.center[0] + inner - 0.5)?;
+            let low = Vector2 { X: mix(p.radius, inner), Y: mix(p.radius, p.half[1] * 1.8) };
             c.SetTopLeftRadius(rad)?;
             c.SetTopRightRadius(rad)?;
-            c.SetBottomLeftRadius(rad)?;
-            c.SetBottomRightRadius(rad)?;
+            c.SetBottomLeftRadius(low)?;
+            c.SetBottomRightRadius(low)?;
             frost.SetIsVisible(p.liquid < 0.999)?;
             }
 
@@ -279,13 +292,31 @@ impl Gpu {
         g.SetTarget(&bmp);
         g.BeginDraw();
         let ([cx, cy], [hw, hh]) = (p.center, p.half);
-        g.PushAxisAlignedClip(&D2D_RECT_F { left: cx - hw, top: cy - hh, right: cx + hw, bottom: cy + hh }, D2D1_ANTIALIAS_MODE_ALIASED);
+        g.PushAxisAlignedClip(&D2D_RECT_F { left: cx - hw - p.bleed, top: cy - hh - p.bleed, right: cx + hw + p.bleed, bottom: cy + hh }, D2D1_ANTIALIAS_MODE_ALIASED);
         ui(&Painter { gpu: self, scale: p.scale, center: cx, top: cy - hh, half: hw });
         g.SetTransform(&place(1.0, 0.0, 0.0));
         g.PopAxisAlignedClip();
         let done = g.EndDraw(None, None);
         g.SetTarget(None);
         done
+    }
+
+    /// Đưa một ảnh BGRA đã nhân alpha lên GPU.
+    /// Bề rộng của một dòng chữ, theo đơn vị 96 DPI.
+    pub fn measure(&self, s: &str, f: Font) -> f32 {
+        let t: Vec<u16> = s.encode_utf16().collect();
+        let mut m = DWRITE_TEXT_METRICS::default();
+        unsafe {
+            let _ = self.write.CreateTextLayout(&t, &self.fonts[f as usize], 4000.0, 100.0).and_then(|l| l.GetMetrics(&mut m));
+        }
+        m.widthIncludingTrailingWhitespace
+    }
+
+    pub fn bitmap(&self, w: u32, h: u32, px: &[u8]) -> Option<Bitmap> {
+        unsafe {
+            self.d2d.CreateBitmap(D2D_SIZE_U { width: w, height: h }, Some(px.as_ptr().cast()), w * 4,
+                &D2D1_BITMAP_PROPERTIES1 { pixelFormat: PIXELS, dpiX: 96.0, dpiY: 96.0, ..Default::default() }).ok()
+        }
     }
 
     /// Đưa ảnh bìa lên GPU nếu là ảnh mới.
@@ -378,6 +409,26 @@ impl Painter<'_> {
         }
     }
 
+    /// Bề rộng của một dòng chữ.
+    pub fn measure(&self, s: &str, f: Font) -> f32 { self.gpu.measure(s, f) }
+
+    /// Ảnh luôn được xin đúng cỡ sẽ vẽ, nên lấy mẫu thường là đủ nét. Kiểu chất lượng cao bắt
+    /// Direct2D nạp thêm hơn chục MB và không trả lại.
+    pub fn bitmap(&self, b: &Bitmap, r: R, a: f32) {
+        unsafe { self.gpu.d2d.DrawBitmap(b, Some(&rect(r)), a, D2D1_INTERPOLATION_MODE_LINEAR, None, None); }
+    }
+
+    /// Vẽ nội dung cỡ `base` phóng cho vừa ô vuông `r`, cả nét chữ cũng phóng theo.
+    pub fn zoomed(&self, r: R, base: f32, f: impl FnOnce(R)) {
+        let (k, mut m) = (r.w / base, Matrix3x2::default());
+        unsafe {
+            self.gpu.d2d.GetTransform(&mut m);
+            self.gpu.d2d.SetTransform(&place(m.M11 * k, m.M31 + m.M11 * r.x, m.M32 + m.M22 * r.y));
+            f(R { x: 0.0, y: 0.0, w: base, h: base });
+            self.gpu.d2d.SetTransform(&m);
+        }
+    }
+
     pub fn rrect(&self, r: R, radius: f32, c: [f32; 3], a: f32) {
         unsafe {
             self.gpu.d2d.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: rect(r), radiusX: radius, radiusY: radius }, self.colour(c, a));
@@ -439,8 +490,7 @@ fn rect(r: R) -> D2D_RECT_F {
 }
 
 /// Theo đúng thứ tự của enum Font. Cỡ chữ theo 96 DPI, phép phóng lo phần còn lại.
-unsafe fn fonts() -> Result<Vec<IDWriteTextFormat>> {
-    let f: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
+unsafe fn fonts(f: &IDWriteFactory) -> Result<Vec<IDWriteTextFormat>> {
     let mut set = None;
     f.GetSystemFontCollection(&mut set, false)?;
     let has = |name: PCWSTR| {
@@ -456,7 +506,7 @@ unsafe fn fonts() -> Result<Vec<IDWriteTextFormat>> {
         (words, 13.5, semi, lead), (words, 12.5, reg, trail), (words, 38.0, semi, lead), (words, 20.0, semi, lead),
         (words, 13.0, reg, lead), (words, 14.5, semi, lead), (words, 14.0, semi, trail), (words, 13.0, semi, mid),
         (icons, 15.0, reg, mid), (icons, 14.0, reg, mid), (icons, 21.0, reg, mid),
-        (words, 13.0, reg, mid), (icons, 10.0, reg, mid),
+        (words, 13.0, reg, mid), (icons, 10.0, reg, mid), (words, 11.5, reg, mid),
     ].into_iter().map(|(name, size, weight, align)| {
         let t = f.CreateTextFormat(name, None, weight, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, w!("vi-VN"))?;
         t.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
