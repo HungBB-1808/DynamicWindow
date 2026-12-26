@@ -53,3 +53,7 @@ Tắt "Transparency effects" hoặc "Animation effects" trong Cài đặt Window
 `--debug <thư mục>` chạy một bản thử riêng: cài đặt, nhật ký và nhịp khung hình (`frames.txt`) nằm trong thư mục đó.
 
 `assets/icon.ps1` vẽ lại biểu tượng.
+
+## Giấy phép
+
+[MIT](LICENSE)

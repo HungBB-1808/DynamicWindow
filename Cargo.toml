@@ -2,6 +2,7 @@
 name = "dynamic-windows"
 version = "0.1.0"
 edition = "2021"
+license = "MIT"
 description = "Đảo động kính lỏng, nhẹ và mượt cho Windows 11"
 publish = false
 
