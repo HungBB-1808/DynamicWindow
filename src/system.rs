@@ -1,5 +1,5 @@
 //! Âm lượng, độ sáng và phát hiện ứng dụng toàn màn hình.
-use windows::core::{implement, w, Result, GUID, PCWSTR};
+use windows::core::{implement, w, Result, BOOL, GUID, PCWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
 use windows::Win32::Graphics::Gdi::*;
@@ -125,4 +125,27 @@ pub fn fullscreen_on(mon: HMONITOR) -> bool {
             "Progman" | "WorkerW" | "Windows.UI.Core.CoreWindow" | "XamlExplorerHostIslandWindow" | "ForegroundStaging"
             | "MultitaskingViewFrame" | "Shell_TrayWnd" | "DynamicWindowsIsland")
     }
+}
+
+/// Các màn hình đang nối: (mã nhận dạng ổn định, tên hiển thị, handle). Màn hình chính đứng đầu.
+pub fn monitors() -> Vec<(String, String, HMONITOR)> {
+    unsafe extern "system" fn each(m: HMONITOR, _: HDC, _: *mut RECT, out: LPARAM) -> BOOL {
+        (*(out.0 as *mut Vec<HMONITOR>)).push(m);
+        BOOL(1)
+    }
+    let mut found: Vec<HMONITOR> = Vec::new();
+    unsafe { let _ = EnumDisplayMonitors(None, None, Some(each), LPARAM(&raw mut found as isize)); }
+    let mut list: Vec<(bool, i32, String, String, HMONITOR)> = found.into_iter().filter_map(|m| unsafe {
+        let mut mi = MONITORINFOEXW::default();
+        mi.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+        if !GetMonitorInfoW(m, (&raw mut mi).cast()).as_bool() { return None; }
+        // Đường dẫn thiết bị không đổi khi rút ra cắm lại, khác với tên \\.\DISPLAY1.
+        let mut dd = DISPLAY_DEVICEW { cb: std::mem::size_of::<DISPLAY_DEVICEW>() as u32, ..Default::default() };
+        let _ = EnumDisplayDevicesW(PCWSTR(mi.szDevice.as_ptr()), 0, &mut dd, 1);
+        let id = String::from_utf16_lossy(&dd.DeviceID).trim_end_matches('\0').to_string();
+        let r = mi.monitorInfo.rcMonitor;
+        Some((mi.monitorInfo.dwFlags & 1 != 0, r.left, id, format!("{}×{}", r.right - r.left, r.bottom - r.top), m))
+    }).collect();
+    list.sort_by_key(|m| (!m.0, m.1));
+    list.into_iter().enumerate().map(|(i, m)| (m.2, format!("Màn hình {} ({})", i + 1, m.3), m.4)).collect()
 }

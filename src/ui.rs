@@ -60,6 +60,7 @@ pub struct Model {
     pub volume: Option<(f32, bool)>,
     pub brightness: Option<u8>,
     pub timer: Timer,
+    pub show_timer: bool,
     /// Nút đang được rê chuột tới, và đang bị nhấn không.
     pub hot: Option<(Hit, bool)>,
 }
@@ -69,15 +70,15 @@ pub struct R { pub x: f32, pub y: f32, pub w: f32, pub h: f32 }
 
 impl R {
     const fn new(x: f32, y: f32, w: f32, h: f32) -> Self { Self { x, y, w, h } }
-    fn has(&self, x: f32, y: f32) -> bool { x >= self.x && x < self.x + self.w && y >= self.y && y < self.y + self.h }
-    fn inset(&self, d: f32) -> Self { Self::new(self.x + d, self.y + d, self.w - 2.0 * d, self.h - 2.0 * d) }
+    pub fn has(&self, x: f32, y: f32) -> bool { x >= self.x && x < self.x + self.w && y >= self.y && y < self.y + self.h }
+    pub fn inset(&self, d: f32) -> Self { Self::new(self.x + d, self.y + d, self.w - 2.0 * d, self.h - 2.0 * d) }
 }
 
 impl Model {
     fn sliders_y(&self) -> f32 { HEAD + if self.track.is_some() { MUSIC + GAP } else { 0.0 } }
     fn has_sliders(&self) -> bool { self.volume.is_some() || self.brightness.is_some() }
     fn timer_y(&self) -> f32 { self.sliders_y() + if self.has_sliders() { SLIDER + GAP } else { 0.0 } }
-    pub fn open_height(&self) -> f32 { self.timer_y() + TIMER + PAD }
+    pub fn open_height(&self) -> f32 { self.timer_y() + if self.show_timer { TIMER } else { -GAP } + PAD }
 
     /// Hai thanh trượt chia đôi hàng; chỉ có một thì chiếm cả hàng.
     fn slider(&self, second: bool) -> R {
@@ -102,7 +103,8 @@ impl Model {
         }
         if self.brightness.is_some() { v.push((Hit::Brightness, self.slider(true))); }
         let (y, right) = (self.timer_y(), OPEN_W - PAD);
-        if self.timer == Timer::Off {
+        if !self.show_timer {
+        } else if self.timer == Timer::Off {
             for i in 0..4 { v.push((Hit::Preset(i), R::new(right - 50.0 * (4 - i) as f32 + 4.0, y, 46.0, TIMER))); }
         } else {
             v.push((Hit::TimerAdd, R::new(right - 142.0, y, 58.0, TIMER)));
@@ -194,7 +196,8 @@ impl Model {
 
         let y = self.timer_y();
         let now = Instant::now();
-        if self.timer == Timer::Off {
+        if !self.show_timer {
+        } else if self.timer == Timer::Off {
             p.text(WATCH, Font::IconSmall, R::new(l, y, 22.0, TIMER), WHITE, a * 0.85);
             p.text("Hẹn giờ (phút)", Font::Body, R::new(l + 30.0, y, 114.0, TIMER), WHITE, a * 0.85);
         } else {
@@ -267,7 +270,7 @@ mod tests {
 
     fn model() -> Model {
         Model { time: String::new(), date: String::new(), battery: None, track: None, volume: Some((0.5, false)),
-            brightness: Some(50), timer: Timer::Off, hot: None }
+            brightness: Some(50), timer: Timer::Off, show_timer: true, hot: None }
     }
 
     #[test]

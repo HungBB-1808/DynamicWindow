@@ -8,7 +8,14 @@
 
 - Rê chuột: đảo phồng nhẹ. Bấm: mở rộng. Rời chuột 0,65 giây hoặc bấm lần nữa: thu lại.
 - Lăn chuột trên đảo: chỉnh âm lượng.
-- Bấm chuột phải: chọn loại kính, thoát.
+- Bấm chuột phải vào đảo hoặc biểu tượng ở khay hệ thống: mở cài đặt, thoát.
+- Mở chương trình lần nữa khi nó đang chạy: hiện cửa sổ cài đặt.
+
+## Cài đặt
+
+Kiểu kính, kích thước, vị trí, khoảng cách tới mép trên, màn hình hiển thị, bật tắt từng tính năng và tự chạy cùng Windows. Thay đổi có hiệu lực ngay.
+
+Cài đặt và nhật ký lỗi nằm ở `%APPDATA%\DynamicWindows`. Nhật ký (`log.txt`) chỉ ghi sự cố, phiên bản Windows, tên card đồ hoạ và cỡ hiển thị; không ghi tên bài hát hay việc bạn đang làm. Chương trình không gửi gì qua mạng.
 
 ## Tính năng
 
@@ -35,8 +42,14 @@ Tắt "Transparency effects" hoặc "Animation effects" trong Cài đặt Window
 | `src/media.rs` | Bài hát đang phát |
 | `src/system.rs` | Âm lượng, độ sáng, phát hiện toàn màn hình |
 | `src/timer.rs` | Hẹn giờ |
+| `src/settings.rs` | Cửa sổ cài đặt |
+| `src/config.rs` | Đọc, lưu cài đặt; tự chạy cùng Windows |
+| `src/tray.rs` | Biểu tượng ở khay hệ thống |
+| `src/log.rs` | Nhật ký lỗi |
 | `src/capture.rs` | Chụp nền cho kính lỏng |
 | `src/spring.rs` | Vật lý lò xo |
 | `shaders/glass.hlsl` | Khúc xạ, viền sáng, bóng đổ (biên dịch lúc build) |
 
-`--debug <thư mục>` ghi nhịp khung hình vào `frames.txt`.
+`--debug <thư mục>` chạy một bản thử riêng: cài đặt, nhật ký và nhịp khung hình (`frames.txt`) nằm trong thư mục đó.
+
+`assets/icon.ps1` vẽ lại biểu tượng.

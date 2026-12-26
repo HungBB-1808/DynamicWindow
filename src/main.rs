@@ -5,26 +5,33 @@
 #![windows_subsystem = "windows"]
 
 mod capture;
+mod config;
 mod gpu;
+mod log;
 mod media;
+mod settings;
 mod spring;
 mod system;
 mod timer;
+mod tray;
 mod ui;
 
 use capture::{Capture, Poll};
-use gpu::{smooth, Gpu, Params};
+use config::{Align, Config, Glass, MAX_GAP};
+use gpu::{smooth, Gpu, Params, Surface};
 use media::{Cmd, Media};
 use spring::Spring;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use system::Audio;
+use settings::{Action, Facts};
 use timer::Timer;
+use tray::Tray;
 use ui::{Compact, Hit, Model, OPEN_W, PRESETS};
-use windows::core::{w, Result, BOOL, PCWSTR};
+use windows::core::{w, Result, BOOL, HSTRING, PCWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::Media::Audio::{PlaySoundW, SND_ALIAS, SND_ASYNC};
@@ -34,11 +41,12 @@ use windows::Win32::System::Power::*;
 use windows::Win32::System::Registry::*;
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::System::SystemServices::GUID_VIDEO_CURRENT_MONITOR_BRIGHTNESS;
-use windows::Win32::System::Threading::{CreateMutexW, INFINITE};
+use windows::Win32::System::Threading::{CreateMutexW, WaitForSingleObject, INFINITE};
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::HiDpi::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
+use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 // Kích thước theo đơn vị 96 DPI.
@@ -46,7 +54,8 @@ const IDLE_H: f32 = 34.0;
 /// Phần phồng thêm khi rê chuột tới.
 const SWELL: (f32, f32) = (12.0, 4.0);
 const MAX_OPEN_H: f32 = 250.0;
-const TOP: f32 = 8.0;
+/// Cách mép trái hoặc phải màn hình khi đảo không nằm giữa.
+const SIDE: f32 = 14.0;
 const OPEN_RADIUS: f32 = 38.0;
 const MARGIN: f32 = 44.0;
 
@@ -65,6 +74,8 @@ const WM_TEST: u32 = WM_APP + 2;
 const WM_MEDIA: u32 = WM_APP + 3;
 const WM_VOLUME: u32 = WM_APP + 4;
 const WM_DEVICE: u32 = WM_APP + 5;
+const WM_TRAY: u32 = WM_APP + 6;
+const WM_SETTINGS: u32 = WM_APP + 7;
 const TIMER_CLOCK: usize = 1;
 
 #[derive(PartialEq)]
@@ -76,6 +87,8 @@ enum Ev {
     Leave,
     Wheel(i32),
     Menu,
+    Settings,
+    TrayLost,
     Clock,
     Power,
     Brightness(u8),
@@ -92,6 +105,10 @@ enum Ev {
 }
 
 thread_local!(static EVENTS: RefCell<VecDeque<Ev>> = const { RefCell::new(VecDeque::new()) });
+
+// Tên cửa sổ, cũng là khoá để chỉ một bản chạy. Bản thử nghiệm dùng tên riêng.
+thread_local!(static NAME: Cell<PCWSTR> = const { Cell::new(w!("DynamicWindows")) });
+thread_local!(static TRAY_LOST: Cell<u32> = const { Cell::new(u32::MAX) });
 
 fn push(e: Ev) {
     EVENTS.with_borrow_mut(|q| {
@@ -141,6 +158,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_DEVICE => push(Ev::Device),
         WM_SNAP => push(Ev::Snap),
         WM_TEST => push(Ev::Test(wp.0)),
+        WM_TRAY => match lp.0 as u32 {
+            WM_LBUTTONUP => push(Ev::Settings),
+            WM_RBUTTONUP => push(Ev::Menu),
+            _ => {}
+        },
+        WM_SETTINGS => push(Ev::Settings),
+        _ if msg == TRAY_LOST.get() => push(Ev::TrayLost),
         WM_CLOSE => PostQuitMessage(0),
         _ => return DefWindowProcW(hwnd, msg, wp, lp),
     }
@@ -155,14 +179,6 @@ unsafe extern "system" fn on_window_event(_: HWINEVENTHOOK, event: u32, hwnd: HW
     }
 }
 
-#[derive(Clone, Copy, PartialEq)]
-enum Glass {
-    /// Kính lỏng khi cắm sạc, kính mờ khi chạy pin.
-    Auto,
-    Frosted,
-    Liquid,
-}
-
 struct Screen {
     mon: HMONITOR,
     /// Góc trên trái của vùng vẽ và của màn hình, theo pixel thật.
@@ -170,26 +186,49 @@ struct Screen {
     mon_origin: (i32, i32),
     size: (u32, u32),
     scale: f32,
+    align: Align,
+    /// Từ mép neo của vùng vẽ tới mép đảo (pixel), khi đảo nằm lệch.
+    side: f32,
 }
 
-fn screen() -> Screen {
+impl Screen {
+    fn same(&self, o: &Self) -> bool {
+        (self.mon, self.origin, self.size, self.scale, self.align) == (o.mon, o.origin, o.size, o.scale, o.align)
+    }
+
+    /// Mép trái của đảo rộng `w` pixel, tính trong vùng vẽ.
+    fn left(&self, w: f32) -> f32 {
+        let full = self.size.0 as f32;
+        match self.align {
+            Align::Left => self.side,
+            Align::Center => (full - w) / 2.0,
+            Align::Right => full - self.side - w,
+        }
+    }
+}
+
+fn screen(cfg: &Config) -> Screen {
+    let list = system::monitors();
+    // Màn hình đã chọn bị rút ra thì tạm về màn hình chính.
+    let mon = list.iter().find(|m| !cfg.monitor.is_empty() && m.0 == cfg.monitor).or(list.first()).map(|m| m.2);
     unsafe {
-        let mon = MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY);
+        let mon = mon.unwrap_or_else(|| MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY));
         let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
         let _ = GetMonitorInfoW(mon, &mut mi);
         let (mut dx, mut dy) = (96, 96);
         let _ = GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
-        let scale = dx as f32 / 96.0;
+        let scale = dx as f32 / 96.0 * cfg.size as f32 / 100.0;
         let m = mi.rcMonitor;
-        let w = (((OPEN_W + MARGIN * 2.0) * scale) as i32).min(m.right - m.left) & !1;
-        let h = ((TOP + MAX_OPEN_H + MARGIN) * scale) as i32;
-        Screen {
-            mon,
-            origin: (m.left + (m.right - m.left - w) / 2, m.top),
-            mon_origin: (m.left, m.top),
-            size: (w as u32, h as u32),
-            scale,
-        }
+        // Vùng vẽ không được lấn sang màn hình bên cạnh, nên phía neo chỉ chừa đúng SIDE.
+        let pads = if cfg.align == Align::Center { MARGIN * 2.0 } else { MARGIN + SIDE };
+        let w = (((OPEN_W + pads) * scale) as i32).min(m.right - m.left) & !1;
+        let h = (((MAX_GAP as f32 + MAX_OPEN_H + MARGIN) * scale) as i32).min(m.bottom - m.top);
+        let x = match cfg.align {
+            Align::Left => m.left,
+            Align::Center => m.left + (m.right - m.left - w) / 2,
+            Align::Right => m.right - w,
+        };
+        Screen { mon, origin: (x, m.top), mon_origin: (m.left, m.top), size: (w as u32, h as u32), scale, align: cfg.align, side: SIDE * scale }
     }
 }
 
@@ -197,13 +236,20 @@ struct App {
     view: HWND,
     touch: HWND,
     screen: Screen,
+    /// Mặt vẽ phải bị huỷ trước thiết bị đã tạo ra nó.
+    surface: Surface,
     gpu: Gpu,
+    cfg: Config,
+    dir: PathBuf,
+    settings: Option<settings::Window>,
+    facts: Facts,
+    tray: Tray,
     cap: Option<Capture>,
     /// Không thử chụp lại trước thời điểm này (sau khi lỗi).
     cap_retry: Instant,
-    glass: Glass,
     ui: Model,
-    media: Media,
+    /// None khi người dùng tắt mục nhạc.
+    media: Option<Media>,
     audio: Option<Audio>,
     on_ac: bool,
     transparency: bool,
@@ -224,6 +270,8 @@ struct App {
     time_up: Option<Instant>,
     drag: Option<Hit>,
     pressed: bool,
+    /// Độ sáng Windows báo gần nhất, kể cả khi mục này đang tắt.
+    bright: Option<u8>,
     bright_set: Instant,
     /// Mức Windows báo về trong lúc kéo, áp dụng khi đã kéo xong.
     bright_late: Option<(u8, Instant)>,
@@ -249,7 +297,7 @@ struct App {
 
 impl App {
     fn wants_liquid(&self) -> bool {
-        self.transparency && match self.glass {
+        self.transparency && match self.cfg.glass {
             Glass::Auto => self.on_ac,
             Glass::Frosted => false,
             Glass::Liquid => true,
@@ -320,10 +368,13 @@ impl App {
         self.sync();
     }
 
+    /// Khoảng cách từ mép trên màn hình tới đảo.
+    fn top(&self) -> f32 { self.cfg.gap as f32 }
+
     /// Đổi vị trí chuột sang toạ độ của bảng mở rộng.
     fn local(&self, x: i32, y: i32) -> (f32, f32) {
         let s = self.screen.scale;
-        (x as f32 / s, y as f32 / s - TOP)
+        (x as f32 / s, y as f32 / s - self.top())
     }
 
     fn slide(&mut self, h: Hit, x: f32) {
@@ -346,12 +397,16 @@ impl App {
         self.dirty = true;
     }
 
+    fn media_cmd(&self, c: Cmd) {
+        if let Some(m) = &self.media { m.send(c); }
+    }
+
     fn press(&mut self, h: Hit) {
         let now = Instant::now();
         match h {
-            Hit::Prev => self.media.send(Cmd::Prev),
-            Hit::Next => self.media.send(Cmd::Next),
-            Hit::Play => self.media.send(Cmd::Toggle),
+            Hit::Prev => self.media_cmd(Cmd::Prev),
+            Hit::Next => self.media_cmd(Cmd::Next),
+            Hit::Play => self.media_cmd(Cmd::Toggle),
             Hit::Mute => if let Some(a) = &self.audio { a.toggle_mute(); self.ui.volume = a.get(); },
             Hit::Preset(i) => self.ui.timer = Timer::start(PRESETS[i], now),
             Hit::TimerAdd => self.ui.timer.add(Duration::from_secs(60)),
@@ -377,7 +432,7 @@ impl App {
     }
 
     fn check_fullscreen(&mut self) {
-        let full = system::fullscreen_on(self.screen.mon);
+        let full = self.cfg.fullscreen && system::fullscreen_on(self.screen.mon);
         if full == self.hidden { return; }
         self.hidden = full;
         if full {
@@ -427,9 +482,9 @@ impl App {
     fn place_touch(&self, w: f32, h: f32) {
         let s = self.screen.scale;
         let (pw, ph) = ((w * s) as i32, (h * s) as i32);
-        let x = self.screen.origin.0 + (self.screen.size.0 as i32 - pw) / 2;
+        let x = self.screen.origin.0 + self.screen.left(pw as f32) as i32;
         // Kéo lên sát mép màn hình để hất chuột lên trên cùng cũng trúng đảo.
-        let top = (TOP * s) as i32;
+        let top = (self.top() * s) as i32;
         unsafe {
             let _ = SetWindowPos(self.touch, Some(HWND_TOPMOST), x, self.screen.origin.1, pw, ph + top, SWP_NOACTIVATE);
         }
@@ -519,7 +574,7 @@ impl App {
                 self.ui.hot = now.map(|h| (h, false));
                 // Đang giữ chuột thì Windows không báo rời, nên tự kiểm tra.
                 let (w, h) = self.shape();
-                if x < 0.0 || x >= w || y < -TOP || y >= h { self.leave(); }
+                if x < 0.0 || x >= w || y < -self.top() || y >= h { self.leave(); }
             }
             Ev::Wheel(d) => {
                 self.wheel += d;
@@ -535,17 +590,20 @@ impl App {
                 }
             }
             Ev::Volume { ours } => {
-                let new = self.audio.as_ref().and_then(|a| a.get());
+                let new = self.read_volume();
                 let changed = new != self.ui.volume;
                 self.ui.volume = new;
                 if changed && !ours { self.show_hud(Compact::Volume); }
             }
             Ev::Device => {
-                if let Some(a) = &mut self.audio { a.rebind(); self.ui.volume = a.get(); }
+                if let Some(a) = &mut self.audio { a.rebind(); }
+                self.ui.volume = self.read_volume();
                 self.sync();
             }
             Ev::Brightness(v) => {
-                let old = self.ui.brightness;
+                let old = self.bright;
+                self.bright = Some(v);
+                if !self.cfg.levels { return Ok(()); }
                 // Đang kéo thì số của mình mới hơn số Windows báo về.
                 let settle = self.bright_set + Duration::from_millis(800);
                 if Instant::now() < settle { self.bright_late = Some((v, settle)); return Ok(()); }
@@ -553,7 +611,7 @@ impl App {
                 // Cảm biến ánh sáng đổi từng chút một: không làm phiền.
                 if old.is_some_and(|o| o.abs_diff(v) >= 4) { self.show_hud(Compact::Brightness); } else { self.sync(); }
             }
-            Ev::Media => { self.ui.track = self.media.track(); self.sync(); }
+            Ev::Media => { self.ui.track = self.media.as_ref().and_then(|m| m.track()); self.sync(); }
             Ev::Foreground => { self.follow_foreground(); self.check_fullscreen(); self.raise(); }
             Ev::Resized => self.check_fullscreen(),
             Ev::Menu => self.menu(),
@@ -562,16 +620,24 @@ impl App {
                 self.raise();
             }
             Ev::Power => { self.refresh(); self.glass_changed(); }
-            Ev::Theme => { (self.transparency, self.motion) = preferences(); self.glass_changed(); }
+            Ev::Theme => {
+                (self.transparency, self.motion) = preferences();
+                self.glass_changed();
+                if let Some(w) = &mut self.settings { w.set_theme(dark_mode()); }
+            }
+            Ev::Settings => self.open_settings(),
+            Ev::TrayLost => self.tray.add(),
             Ev::Display => {
                 // Cả hai cửa sổ đều nhận tin này, và nó cũng đến khi không có gì đổi.
-                let s = screen();
-                let old = &self.screen;
-                if (s.mon, s.origin, s.size, s.scale) != (old.mon, old.origin, old.size, old.scale) { self.rebuild()?; }
+                self.facts.monitors = monitor_names();
+                if let Some(w) = &mut self.settings { w.dirty = true; }
+                if !screen(&self.cfg).same(&self.screen) { self.rebuild(false)?; }
             }
             Ev::Test(n) => if self.debug.is_some() {
                 match n {
-                    0 => self.rebuild()?,
+                    0 => self.rebuild(true)?,
+                    1 => panic!("thử nhật ký"),
+                    2 => if let Some(w) = &mut self.settings { w.set_theme(false); },
                     // Hẹn giờ n giây.
                     _ => {
                         let total = Duration::from_secs(n as u64);
@@ -599,6 +665,7 @@ impl App {
 
     fn refresh(&mut self) {
         let (time, date, battery, ac, next) = read_status();
+        let battery = battery.filter(|_| self.cfg.battery);
         self.on_ac = ac;
         if (&time, &date, battery) != (&self.ui.time, &self.ui.date, self.ui.battery) {
             (self.ui.time, self.ui.date, self.ui.battery) = (time, date, battery);
@@ -607,60 +674,122 @@ impl App {
         unsafe { SetTimer(Some(self.touch), TIMER_CLOCK, next, None); }
     }
 
-    /// Đổi độ phân giải, DPI hoặc mất card đồ hoạ: dựng lại phần vẽ.
-    fn rebuild(&mut self) -> Result<()> {
+    /// Đổi màn hình, kích thước, vị trí: tạo lại cửa sổ hiển thị. `lost`: phải thay cả
+    /// thiết bị đồ hoạ (cập nhật driver, ngủ dậy...).
+    fn rebuild(&mut self, lost: bool) -> Result<()> {
         // Ngay sau khi cập nhật driver, card đồ hoạ có thể chưa sẵn sàng: thử lại vài lần.
         for _ in 0..20 {
-            if self.try_rebuild().is_ok() { return Ok(()); }
+            match self.try_rebuild(lost) {
+                Ok(()) => return Ok(()),
+                Err(e) => log::line(&format!("Chưa dựng lại được phần vẽ: {e}")),
+            }
             std::thread::sleep(Duration::from_millis(500));
         }
-        self.try_rebuild()
+        self.try_rebuild(true)
     }
 
-    fn try_rebuild(&mut self) -> Result<()> {
+    fn try_rebuild(&mut self, lost: bool) -> Result<()> {
         self.release_capture();
-        self.screen = screen();
-        let s = &self.screen;
-        unsafe {
-            let _ = SetWindowPos(self.view, Some(HWND_TOPMOST), s.origin.0, s.origin.1, s.size.0 as i32, s.size.1 as i32, SWP_NOACTIVATE);
-        }
-        // Một cửa sổ chỉ gắn được một cây hình ảnh, nên thay cửa sổ hiển thị luôn.
-        let view = create_view(s, !self.hidden)?;
-        match Gpu::new(view, s.mon, s.size) {
-            Ok(gpu) => self.gpu = gpu,
+        let s = screen(&self.cfg);
+        // Màn hình khác có thể nối với card đồ hoạ khác.
+        let gpu = if lost || s.mon != self.screen.mon { Some(Gpu::new(s.mon)?) } else { None };
+        let view = create_view(&s, !self.hidden)?;
+        match gpu.as_ref().unwrap_or(&self.gpu).surface(view, s.size, true) {
+            Ok(n) => self.surface = n,
             Err(e) => {
                 unsafe { let _ = DestroyWindow(view); }
                 return Err(e);
             }
         }
+        if let Some(g) = gpu {
+            if let Some(w) = &mut self.settings { let _ = w.attach(&g); }
+            self.gpu = g;
+        }
         unsafe { let _ = DestroyWindow(std::mem::replace(&mut self.view, view)); }
+        self.screen = s;
         self.retarget();
+        self.raise();
         Ok(())
     }
 
     fn menu(&mut self) {
         unsafe {
             let Ok(m) = CreatePopupMenu() else { return };
-            let check = |g| if self.glass == g { MF_CHECKED } else { MF_UNCHECKED };
-            let _ = AppendMenuW(m, check(Glass::Auto), 1, w!("Kính tự động (lỏng khi cắm sạc)"));
-            let _ = AppendMenuW(m, check(Glass::Liquid), 2, w!("Luôn dùng kính lỏng"));
-            let _ = AppendMenuW(m, check(Glass::Frosted), 3, w!("Chỉ dùng kính mờ"));
+            let _ = AppendMenuW(m, MF_STRING, 1, w!("Cài đặt…"));
             let _ = AppendMenuW(m, MF_SEPARATOR, 0, PCWSTR::null());
             let _ = AppendMenuW(m, MF_STRING, 9, w!("Thoát"));
+            let _ = SetMenuDefaultItem(m, 1, 0);
             let mut p = POINT::default();
             let _ = GetCursorPos(&mut p);
             let _ = SetForegroundWindow(self.touch);
             let pick = TrackPopupMenu(m, TPM_RETURNCMD | TPM_NONOTIFY, p.x, p.y, None, self.touch, None);
             let _ = DestroyMenu(m);
             match pick.0 {
-                1 => self.glass = Glass::Auto,
-                2 => self.glass = Glass::Liquid,
-                3 => self.glass = Glass::Frosted,
+                1 => self.open_settings(),
                 9 => PostQuitMessage(0),
-                _ => return,
+                _ => {}
             }
         }
-        self.glass_changed();
+    }
+
+    fn open_settings(&mut self) {
+        if self.settings.is_none() {
+            self.facts = Facts { monitors: monitor_names(), autostart: config::autostart() };
+            match settings::Window::open(&self.gpu, dark_mode()) {
+                Ok(w) => self.settings = Some(w),
+                Err(e) => return log::line(&format!("Không mở được cài đặt: {e}")),
+            }
+        }
+        if let Some(w) = &self.settings { w.show(); }
+    }
+
+    fn settings_event(&mut self, e: settings::Ev) -> Result<()> {
+        let Some(w) = &mut self.settings else { return Ok(()) };
+        match w.handle(e, &self.cfg, &self.facts, &self.gpu) {
+            Some(Action::Change(c)) => self.apply(c)?,
+            Some(Action::Autostart(on)) => {
+                if !config::set_autostart(on) { log::line("Không đổi được mục tự chạy cùng Windows"); }
+                self.facts.autostart = config::autostart();
+            }
+            Some(Action::OpenLog) => unsafe {
+                let dir = HSTRING::from(self.dir.as_os_str());
+                ShellExecuteW(None, w!("open"), &dir, None, None, SW_SHOWNORMAL);
+            },
+            Some(Action::Close) => { self.settings = None; self.gpu.trim(); }
+            None => {}
+        }
+        Ok(())
+    }
+
+    /// Dùng cài đặt mới ngay, và lưu lại.
+    fn apply(&mut self, new: Config) -> Result<()> {
+        if let Err(e) = new.save(&self.dir) { log::line(&format!("Không lưu được cài đặt: {e}")); }
+        let old = std::mem::replace(&mut self.cfg, new);
+        if let Some(w) = &mut self.settings { w.dirty = true; }
+        if self.cfg.music != old.music {
+            self.media = self.cfg.music.then(|| Media::start(self.touch, WM_MEDIA));
+            self.ui.track = None;
+        }
+        self.load_features();
+        self.refresh();
+        if !screen(&self.cfg).same(&self.screen) { self.rebuild(false)?; }
+        if self.cfg.glass != old.glass { self.glass_changed(); }
+        self.check_fullscreen();
+        self.sync();
+        self.retarget();
+        Ok(())
+    }
+
+    fn read_volume(&self) -> Option<(f32, bool)> {
+        self.audio.as_ref().filter(|_| self.cfg.levels).and_then(|a| a.get())
+    }
+
+    fn load_features(&mut self) {
+        self.ui.volume = self.read_volume();
+        self.ui.brightness = self.bright.filter(|_| self.cfg.levels);
+        if !self.cfg.levels { self.hud = None; }
+        self.ui.show_timer = self.cfg.timer;
+        if !self.cfg.timer { (self.ui.timer, self.time_up) = (Timer::Off, None); }
     }
 
     fn deadlines(&mut self) {
@@ -732,10 +861,11 @@ impl App {
     fn render(&mut self) -> Result<()> {
         let s = self.screen.scale;
         let (w, h) = (self.w.x.max(20.0) * s, self.h.x.max(20.0) * s);
+        let top = self.top() * s;
         let open = self.open.x.clamp(0.0, 1.0);
         let p = Params {
             canvas: [self.screen.size.0 as f32, self.screen.size.1 as f32],
-            center: [self.screen.size.0 as f32 / 2.0, TOP * s + h / 2.0 - self.hide.x * (TOP * s + h + 30.0 * s)],
+            center: [self.screen.left(w) + w / 2.0, top + h / 2.0 - self.hide.x * (top + h + 30.0 * s)],
             half: [w / 2.0, h / 2.0],
             radius: (h / 2.0).min(OPEN_RADIUS * s),
             liquid: if self.cap.is_some() { smooth(0.0, 1.0, self.liquid.x) } else { 0.0 },
@@ -753,7 +883,7 @@ impl App {
         };
         self.gpu.set_art(self.ui.track.as_ref().and_then(|t| t.art.as_ref()));
         let (ui, kind, was, fade) = (&self.ui, self.kind, self.was, self.fade.x.clamp(0.0, 1.0));
-        let drawn = self.gpu.draw(&p, self.cap.as_ref(), shot.as_deref(), |g| {
+        let drawn = self.gpu.draw(&self.surface, &p, self.cap.as_ref(), shot.as_deref(), |g| {
             let compact = 1.0 - smooth(0.0, 0.35, open);
             g.from_left();
             if kind != was { ui.draw_compact(g, was, w / s, h / s, compact * (1.0 - fade * 2.0)); }
@@ -765,7 +895,10 @@ impl App {
         match drawn {
             Ok(()) => Ok(()),
             // Card đồ hoạ bị reset (cập nhật driver, ngủ dậy): dựng lại một lần.
-            Err(_) => self.rebuild(),
+            Err(e) => {
+                log::line(&format!("Mất thiết bị đồ hoạ: {e}"));
+                self.rebuild(true)
+            }
         }
     }
 
@@ -786,6 +919,31 @@ impl App {
         if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("frames.txt")) {
             let _ = f.write_all(line.as_bytes());
         }
+    }
+}
+
+/// Số bản build của Windows, ví dụ 26100.
+fn windows_build() -> String {
+    unsafe {
+        let (mut b, mut n) = ([0u16; 16], 32u32);
+        let _ = RegGetValueW(HKEY_LOCAL_MACHINE, w!("SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion"), w!("CurrentBuildNumber"),
+            RRF_RT_REG_SZ, None, Some(b.as_mut_ptr().cast()), Some(&mut n));
+        String::from_utf16_lossy(&b).trim_end_matches('\0').to_string()
+    }
+}
+
+fn monitor_names() -> Vec<(String, String)> {
+    let mut v = vec![(String::new(), "Màn hình chính".to_string())];
+    v.extend(system::monitors().into_iter().filter(|m| !m.0.is_empty()).map(|m| (m.0, m.1)));
+    v
+}
+
+fn dark_mode() -> bool {
+    unsafe {
+        let (mut light, mut n) = (0u32, 4u32);
+        let _ = RegGetValueW(HKEY_CURRENT_USER, w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"),
+            w!("AppsUseLightTheme"), RRF_RT_REG_DWORD, None, Some((&raw mut light).cast()), Some(&mut n));
+        light == 0
     }
 }
 
@@ -822,7 +980,7 @@ fn create_window(ex: WINDOW_EX_STYLE, (x, y): (i32, i32), (w, h): (i32, i32)) ->
     unsafe {
         let ex = ex | WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
         let inst = GetModuleHandleW(None)?;
-        CreateWindowExW(ex, w!("DynamicWindowsIsland"), w!("DynamicWindows"), WS_POPUP, x, y, w, h, None, None, Some(inst.into()), None)
+        CreateWindowExW(ex, w!("DynamicWindowsIsland"), NAME.get(), WS_POPUP, x, y, w, h, None, None, Some(inst.into()), None)
     }
 }
 
@@ -832,17 +990,37 @@ fn create_view(s: &Screen, show: bool) -> Result<HWND> {
     Ok(v)
 }
 
-fn main() -> Result<()> {
-    let mut args = std::env::args().skip(1);
-    let debug = match args.next().as_deref() {
-        Some("--debug") => args.next().map(PathBuf::from),
-        _ => None,
-    };
+fn main() {
+    let mut args = std::env::args_os().skip(1);
+    let debug = args.next().filter(|a| a == "--debug").and_then(|_| args.next()).map(PathBuf::from);
+    // Khi thử nghiệm, cài đặt và nhật ký nằm riêng, không đụng tới của người dùng.
+    let dir = debug.clone().unwrap_or_else(config::folder);
+    log::start(dir.clone());
+    if let Err(e) = run(debug, dir) {
+        log::line(&format!("Dừng vì lỗi: {e}"));
+        unsafe {
+            MessageBoxW(None, &HSTRING::from(format!("DynamicWindows không chạy được.\n\n{e}")), w!("DynamicWindows"), MB_ICONERROR);
+        }
+    }
+}
+
+fn run(debug: Option<PathBuf>, dir: PathBuf) -> Result<()> {
     unsafe {
-        // Chỉ cho một đảo chạy.
-        let _one = CreateMutexW(None, true, w!("DynamicWindowsIsland.One"))?;
-        if GetLastError() == ERROR_ALREADY_EXISTS { return Ok(()); }
-        SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)?;
+        // Chỉ cho một đảo chạy. Mở lần nữa nghĩa là muốn chỉnh gì đó: hiện cài đặt.
+        if debug.is_some() { NAME.set(w!("DynamicWindows.Test")); }
+        let lock = if debug.is_some() { w!("DynamicWindowsIsland.Test") } else { w!("DynamicWindowsIsland.One") };
+        let _one = CreateMutexW(None, true, lock)?;
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            if let Ok(h) = FindWindowW(w!("DynamicWindowsIsland"), NAME.get()) {
+                let mut pid = 0;
+                GetWindowThreadProcessId(h, Some(&mut pid));
+                let _ = AllowSetForegroundWindow(pid);
+                let _ = PostMessageW(Some(h), WM_SETTINGS, WPARAM(0), LPARAM(0));
+            }
+            return Ok(());
+        }
+        // Manifest đã khai báo; gọi lại chỉ để phòng khi thiếu manifest.
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
         let _queue = gpu::dispatcher_queue()?;
         RegisterClassW(&WNDCLASSW {
@@ -852,17 +1030,23 @@ fn main() -> Result<()> {
             lpszClassName: w!("DynamicWindowsIsland"),
             ..Default::default()
         });
-        let screen = screen();
+        TRAY_LOST.set(tray::restart_message());
+        let cfg = Config::load(&dir);
+        if debug.is_none() { config::refresh_autostart(); }
+        let screen = screen(&cfg);
         let view = create_view(&screen, true)?;
         let touch = create_window(WINDOW_EX_STYLE(0), screen.origin, (1, 1))?;
-        let gpu = Gpu::new(view, screen.mon, screen.size)?;
+        let gpu = Gpu::new(screen.mon)?;
+        let surface = gpu.surface(view, screen.size, true)?;
+        log::line(&format!("Chạy bản {} | Windows build {} | {} | {}x{} @{:.0}%", env!("CARGO_PKG_VERSION"), windows_build(), gpu.name(),
+            screen.size.0, screen.size.1, screen.scale * 100.0));
         let (time, date, battery, on_ac, _) = read_status();
         let audio = Audio::new(touch, WM_VOLUME, WM_DEVICE).ok();
         let ui = Model {
-            time, date, battery, track: None, volume: audio.as_ref().and_then(|a| a.get()), brightness: None,
-            timer: Timer::Off, hot: None,
+            time, date, battery, track: None, volume: None, brightness: None,
+            timer: Timer::Off, show_timer: true, hot: None,
         };
-        let media = Media::start(touch, WM_MEDIA);
+        let media = cfg.music.then(|| Media::start(touch, WM_MEDIA));
         // Windows báo ngay mức hiện tại sau khi đăng ký; máy bàn thì không báo gì.
         let _bright = RegisterPowerSettingNotification(HANDLE(touch.0), &GUID_VIDEO_CURRENT_MONITOR_BRIGHTNESS, DEVICE_NOTIFY_WINDOW_HANDLE);
         SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, None, Some(on_window_event), 0, 0,
@@ -870,13 +1054,15 @@ fn main() -> Result<()> {
         let (transparency, motion) = preferences();
         let now = Instant::now();
         let mut app = App {
-            view, touch, screen, gpu, cap: None, cap_retry: now, glass: Glass::Auto, ui, media, audio, on_ac, transparency, motion,
+            view, touch, screen, surface, gpu, cfg, dir, settings: None, facts: Facts { monitors: Vec::new(), autostart: false }, tray: Tray::new(touch, WM_TRAY),
+            cap: None, cap_retry: now, ui, media, audio, on_ac, transparency, motion,
             w: Spring::at(IDLE_H), h: Spring::at(IDLE_H), open: Spring::at(0.0), liquid: Spring::at(0.0),
             hide: Spring::at(0.0), kind: Compact::Clock, was: Compact::Clock, fade: Spring::at(1.0), hud: None, time_up: None,
-            drag: None, pressed: false, bright_set: now - Duration::from_secs(5), bright_late: None, wheel: 0, tick: None, hidden: false, watch: None,
+            drag: None, pressed: false, bright: None, bright_set: now - Duration::from_secs(5), bright_late: None, wheel: 0, tick: None, hidden: false, watch: None,
             inside: false, opened: false, close_at: None, release_at: None, last: now, animating: false, dirty: true,
             debug, snap: 0, want_snap: false, stats: Vec::new(),
         };
+        app.load_features();
         app.refresh();
         app.retarget();
         let _ = ShowWindow(touch, SW_SHOWNOACTIVATE);
@@ -890,15 +1076,26 @@ fn main() -> Result<()> {
                 DispatchMessageW(&m);
             }
             while let Some(e) = EVENTS.with_borrow_mut(|q| q.pop_front()) { app.handle(e)?; }
+            while let Some(e) = settings::next_event() { app.settings_event(e)?; }
             app.deadlines();
 
-            if app.animating || (app.dirty && !app.hidden) {
-                // Đợi màn hình sẵn sàng nhận khung mới, hoặc có sự kiện.
-                let r = MsgWaitForMultipleObjectsEx(Some(&[app.gpu.waitable]), 100, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
-                if r != WAIT_EVENT(WAIT_OBJECT_0.0 + 1) { app.frame()?; }
-            } else {
-                MsgWaitForMultipleObjectsEx(None, app.idle_wait(), QS_ALLINPUT, MWMO_INPUTAVAILABLE);
-                app.poll_capture();
+            // Đợi màn hình sẵn sàng nhận khung mới cho từng cửa sổ đang cần vẽ, hoặc có sự kiện.
+            let island = (app.animating || (app.dirty && !app.hidden)).then_some(app.surface.waitable);
+            let panel = app.settings.as_ref().and_then(|w| w.waitable());
+            let wait: Vec<HANDLE> = island.into_iter().chain(panel).collect();
+            let ms = if wait.is_empty() { app.idle_wait() } else { 100 };
+            let got = MsgWaitForMultipleObjectsEx(if wait.is_empty() { None } else { Some(&wait) }, ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+            // Lệnh chờ chỉ báo một cửa sổ mỗi lần, nên hỏi riêng cửa sổ còn lại. Hết giờ mà
+            // chưa thấy tín hiệu thì cứ vẽ, để không bao giờ bị kẹt.
+            let ready = |h: Option<HANDLE>| h.is_some_and(|h| {
+                got == WAIT_TIMEOUT || wait.get(got.0 as usize) == Some(&h) || WaitForSingleObject(h, 0) == WAIT_OBJECT_0
+            });
+            let (draw_island, draw_panel) = (ready(island), ready(panel));
+            if draw_island { app.frame()?; } else if island.is_none() { app.poll_capture(); }
+            if draw_panel {
+                if let Some(w) = &mut app.settings {
+                    if w.frame(&app.gpu, &app.cfg, &app.facts, app.motion).is_err() { app.rebuild(true)?; }
+                }
             }
         }
     }

@@ -41,7 +41,7 @@ impl Track {
 }
 
 #[derive(PartialEq)]
-pub enum Cmd { Session, Track, State, Toggle, Next, Prev }
+pub enum Cmd { Session, Track, State, Toggle, Next, Prev, Quit }
 
 pub struct Media {
     tx: Sender<Cmd>,
@@ -64,6 +64,10 @@ impl Media {
 
     pub fn send(&self, c: Cmd) { let _ = self.tx.send(c); }
     pub fn track(&self) -> Option<Track> { self.now.lock().unwrap().clone() }
+}
+
+impl Drop for Media {
+    fn drop(&mut self) { let _ = self.tx.send(Cmd::Quit); }
 }
 
 struct Bound { s: Session, tokens: [i64; 3] }
@@ -91,7 +95,7 @@ impl Drop for Bound {
 fn run(tx: Sender<Cmd>, rx: Receiver<Cmd>, now: &Mutex<Option<Track>>, hwnd: isize, msg: u32) -> Result<()> {
     let mgr = Manager::RequestAsync()?.join()?;
     let t = tx.clone();
-    mgr.CurrentSessionChanged(&TypedEventHandler::new(move |_, _| { let _ = t.send(Cmd::Session); Ok(()) }))?;
+    let watch = mgr.CurrentSessionChanged(&TypedEventHandler::new(move |_, _| { let _ = t.send(Cmd::Session); Ok(()) }))?;
     let mut bound: Option<Bound> = None;
     let mut raw: Vec<u8> = Vec::new();
     let _ = tx.send(Cmd::Session);
@@ -99,6 +103,7 @@ fn run(tx: Sender<Cmd>, rx: Receiver<Cmd>, now: &Mutex<Option<Track>>, hwnd: isi
         // Đổi bài thường bắn cả chùm sự kiện: gộp lại xử lý một lần.
         let mut cmds = vec![first];
         while let Ok(c) = rx.try_recv() { if !cmds.contains(&c) || matches!(c, Cmd::Next | Cmd::Prev) { cmds.push(c); } }
+        if cmds.contains(&Cmd::Quit) { break; }
         if cmds.contains(&Cmd::Session) {
             bound = mgr.GetCurrentSession().ok().and_then(|s| Bound::new(s, &tx).ok());
         }
@@ -118,6 +123,7 @@ fn run(tx: Sender<Cmd>, rx: Receiver<Cmd>, now: &Mutex<Option<Track>>, hwnd: isi
         *now.lock().unwrap() = next;
         unsafe { let _ = PostMessageW(Some(HWND(hwnd as *mut _)), msg, WPARAM(0), LPARAM(0)); }
     }
+    let _ = mgr.RemoveCurrentSessionChanged(watch);
     Ok(())
 }
 

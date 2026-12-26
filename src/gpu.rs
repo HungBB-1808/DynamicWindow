@@ -37,14 +37,13 @@ pub struct Params {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-pub enum Font { Small, SmallRight, Big, Title, Body, BodyBold, BodyRight, Chip, Icon, IconSmall, IconBig }
+pub enum Font { Small, SmallRight, Big, Title, Body, BodyBold, BodyRight, Chip, Icon, IconSmall, IconBig, Mid, IconTiny }
 
 pub struct Gpu {
     pub dev: ID3D11Device,
     pub ctx: ID3D11DeviceContext,
     pub output: IDXGIOutput,
-    swap: IDXGISwapChain2,
-    pub waitable: HANDLE,
+    factory: IDXGIFactory2,
     vs: ID3D11VertexShader,
     ps: ID3D11PixelShader,
     cbuf: ID3D11Buffer,
@@ -55,12 +54,18 @@ pub struct Gpu {
     /// Ảnh bìa đã đưa lên GPU, kèm dữ liệu gốc để biết khi nào đổi.
     art: RefCell<Option<(Arc<Vec<u8>>, ID2D1BitmapBrush)>>,
     round: ID2D1StrokeStyle,
-    frost: SpriteVisual,
-    clip: RectangleClip,
+    compositor: Compositor,
+}
+
+/// Mặt vẽ gắn với một cửa sổ.
+pub struct Surface {
+    swap: IDXGISwapChain2,
+    pub waitable: HANDLE,
+    /// Lớp kính mờ của Windows nằm dưới lớp tự vẽ, và khung cắt của nó.
+    frost: Option<(SpriteVisual, RectangleClip)>,
     size: (u32, u32),
     // Giữ sống trong suốt thời gian cửa sổ tồn tại.
     _target: DesktopWindowTarget,
-    _compositor: Compositor,
 }
 
 pub fn dispatcher_queue() -> Result<DispatcherQueueController> {
@@ -90,7 +95,7 @@ unsafe fn find_output(mon: HMONITOR) -> Result<(IDXGIAdapter1, IDXGIOutput)> {
 }
 
 impl Gpu {
-    pub fn new(hwnd: HWND, mon: HMONITOR, size: (u32, u32)) -> Result<Self> {
+    pub fn new(mon: HMONITOR) -> Result<Self> {
         unsafe {
             let (adapter, output) = find_output(mon)?;
             let (mut dev, mut ctx) = (None, None);
@@ -100,23 +105,7 @@ impl Gpu {
             let (dev, ctx) = (dev.unwrap(), ctx.unwrap());
             let dxgi: IDXGIDevice = dev.cast()?;
 
-            let desc = DXGI_SWAP_CHAIN_DESC1 {
-                Width: size.0, Height: size.1,
-                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-                BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-                BufferCount: 2,
-                Scaling: DXGI_SCALING_STRETCH,
-                SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
-                AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
-                Flags: DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0 as u32,
-                ..Default::default()
-            };
             let factory: IDXGIFactory2 = adapter.GetParent()?;
-            let swap: IDXGISwapChain2 = factory.CreateSwapChainForComposition(&dev, &desc, None)?.cast()?;
-            swap.SetMaximumFrameLatency(1)?;
-            let waitable = swap.GetFrameLatencyWaitableObject();
-
             let (mut vs, mut ps) = (None, None);
             dev.CreateVertexShader(include_bytes!(concat!(env!("OUT_DIR"), "/vs.cso")), None, Some(&mut vs))?;
             dev.CreatePixelShader(include_bytes!(concat!(env!("OUT_DIR"), "/ps.cso")), None, Some(&mut ps))?;
@@ -146,33 +135,64 @@ impl Gpu {
                 startCap: D2D1_CAP_STYLE_ROUND, endCap: D2D1_CAP_STYLE_ROUND, dashCap: D2D1_CAP_STYLE_ROUND, ..Default::default()
             }, None)?;
 
-            // Cây hình ảnh: lớp mờ của Windows ở dưới, lớp tự vẽ ở trên.
-            let on: i32 = 1;
-            let _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_HOSTBACKDROPBRUSH, (&raw const on).cast(), 4);
-            let compositor = Compositor::new()?;
+            Ok(Self {
+                dev, ctx, output, factory, vs: vs.unwrap(), ps: ps.unwrap(), cbuf: cbuf.unwrap(), sampler: sampler.unwrap(),
+                d2d, brush, fonts, art: RefCell::new(None), round, compositor: Compositor::new()?,
+            })
+        }
+    }
+
+    /// Tên card đồ hoạ, để ghi vào nhật ký.
+    pub fn name(&self) -> String {
+        unsafe {
+            self.dev.cast::<IDXGIDevice>().and_then(|d| d.GetAdapter()).and_then(|a| a.GetDesc())
+                .map(|d| String::from_utf16_lossy(&d.Description).trim_end_matches('\0').to_string()).unwrap_or_default()
+        }
+    }
+
+    pub fn surface(&self, hwnd: HWND, size: (u32, u32), glass: bool) -> Result<Surface> {
+        unsafe {
+            let desc = DXGI_SWAP_CHAIN_DESC1 {
+                Width: size.0, Height: size.1,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+                BufferCount: 2,
+                Scaling: DXGI_SCALING_STRETCH,
+                SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+                AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
+                Flags: DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0 as u32,
+                ..Default::default()
+            };
+            let swap: IDXGISwapChain2 = self.factory.CreateSwapChainForComposition(&self.dev, &desc, None)?.cast()?;
+            swap.SetMaximumFrameLatency(1)?;
+            let waitable = swap.GetFrameLatencyWaitableObject();
+
+            let compositor = &self.compositor;
             let target = compositor.cast::<ICompositorDesktopInterop>()?.CreateDesktopWindowTarget(hwnd, true)?;
             let root = compositor.CreateContainerVisual()?;
             let full = Vector2 { X: size.0 as f32, Y: size.1 as f32 };
-            let frost = compositor.CreateSpriteVisual()?;
-            frost.SetSize(full)?;
-            frost.SetBrush(&compositor.CreateHostBackdropBrush()?)?;
-            let clip = compositor.CreateRectangleClip()?;
-            frost.SetClip(&clip)?;
             let surface = compositor.cast::<ICompositorInterop>()?.CreateCompositionSurfaceForSwapChain(&swap)?;
             let paint = compositor.CreateSpriteVisual()?;
             paint.SetSize(full)?;
             let sb = compositor.CreateSurfaceBrushWithSurface(&surface)?;
             sb.SetStretch(CompositionStretch::None)?;
             paint.SetBrush(&sb)?;
-            root.Children()?.InsertAtBottom(&frost)?;
             root.Children()?.InsertAtTop(&paint)?;
+            let mut frost = None;
+            if glass {
+                let on: i32 = 1;
+                let _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_HOSTBACKDROPBRUSH, (&raw const on).cast(), 4);
+                let v = compositor.CreateSpriteVisual()?;
+                v.SetSize(full)?;
+                v.SetBrush(&compositor.CreateHostBackdropBrush()?)?;
+                let clip = compositor.CreateRectangleClip()?;
+                v.SetClip(&clip)?;
+                root.Children()?.InsertAtBottom(&v)?;
+                frost = Some((v, clip));
+            }
             target.SetRoot(&root)?;
-
-            Ok(Self {
-                dev, ctx, output, swap, waitable, vs: vs.unwrap(), ps: ps.unwrap(), cbuf: cbuf.unwrap(),
-                sampler: sampler.unwrap(), d2d, brush, fonts, art: RefCell::new(None), round, frost, clip, size,
-                _target: target, _compositor: compositor,
-            })
+            Ok(Surface { swap, waitable, frost, size, _target: target })
         }
     }
 
@@ -193,11 +213,11 @@ impl Gpu {
         }
     }
 
-    pub fn draw(&self, p: &Params, bg: Option<&Capture>, snap: Option<&std::path::Path>, ui: impl FnOnce(&Painter)) -> Result<()> {
+    pub fn draw(&self, s: &Surface, p: &Params, bg: Option<&Capture>, snap: Option<&std::path::Path>, ui: impl FnOnce(&Painter)) -> Result<()> {
         unsafe {
             let (l, t) = (p.center[0] - p.half[0], p.center[1] - p.half[1]);
             let (r, b) = (p.center[0] + p.half[0], p.center[1] + p.half[1]);
-            let c = &self.clip;
+            if let Some((frost, c)) = &s.frost {
             // Thụt nửa pixel để lớp mờ không lòi ra ngoài viền.
             c.SetLeft(l + 0.5)?;
             c.SetTop(t + 0.5)?;
@@ -208,16 +228,17 @@ impl Gpu {
             c.SetTopRightRadius(rad)?;
             c.SetBottomLeftRadius(rad)?;
             c.SetBottomRightRadius(rad)?;
-            self.frost.SetIsVisible(p.liquid < 0.999)?;
+            frost.SetIsVisible(p.liquid < 0.999)?;
+            }
 
-            let back: ID3D11Texture2D = self.swap.GetBuffer(0)?;
+            let back: ID3D11Texture2D = s.swap.GetBuffer(0)?;
             let mut rtv = None;
             self.dev.CreateRenderTargetView(&back, None, Some(&mut rtv))?;
             let x = &self.ctx;
             x.UpdateSubresource(&self.cbuf, 0, None, (p as *const Params).cast(), 0, 0);
             x.OMSetRenderTargets(Some(&[rtv]), None);
             x.RSSetViewports(Some(&[D3D11_VIEWPORT {
-                Width: self.size.0 as f32, Height: self.size.1 as f32, MaxDepth: 1.0, ..Default::default()
+                Width: s.size.0 as f32, Height: s.size.1 as f32, MaxDepth: 1.0, ..Default::default()
             }]));
             x.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
             x.VSSetShader(&self.vs, None);
@@ -231,7 +252,20 @@ impl Gpu {
 
             self.paint_ui(&back, p, ui)?;
             if let Some(path) = snap { self.save(&back, path)?; }
-            self.swap.Present(1, DXGI_PRESENT(0)).ok()
+            s.swap.Present(1, DXGI_PRESENT(0)).ok()
+        }
+    }
+
+    /// Vẽ một cửa sổ thường, nền một màu.
+    pub fn panel(&self, s: &Surface, scale: f32, [r, g, b]: [f32; 3], ui: impl FnOnce(&Painter)) -> Result<()> {
+        unsafe {
+            let back: ID3D11Texture2D = s.swap.GetBuffer(0)?;
+            let mut rtv = None;
+            self.dev.CreateRenderTargetView(&back, None, Some(&mut rtv))?;
+            if let Some(v) = &rtv { self.ctx.ClearRenderTargetView(v, &[r, g, b, 1.0]); }
+            let half = [s.size.0 as f32 / 2.0, s.size.1 as f32 / 2.0];
+            self.paint_ui(&back, &Params { center: half, half, scale, ..Default::default() }, ui)?;
+            s.swap.Present(1, DXGI_PRESENT(0)).ok()
         }
     }
 
@@ -296,7 +330,7 @@ impl Gpu {
     }
 }
 
-impl Drop for Gpu {
+impl Drop for Surface {
     fn drop(&mut self) {
         unsafe { let _ = windows::Win32::Foundation::CloseHandle(self.waitable); }
     }
@@ -347,6 +381,12 @@ impl Painter<'_> {
     pub fn rrect(&self, r: R, radius: f32, c: [f32; 3], a: f32) {
         unsafe {
             self.gpu.d2d.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: rect(r), radiusX: radius, radiusY: radius }, self.colour(c, a));
+        }
+    }
+
+    pub fn outline(&self, r: R, radius: f32, width: f32, c: [f32; 3], a: f32) {
+        unsafe {
+            self.gpu.d2d.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: rect(r), radiusX: radius, radiusY: radius }, self.colour(c, a), width, None);
         }
     }
 
@@ -416,6 +456,7 @@ unsafe fn fonts() -> Result<Vec<IDWriteTextFormat>> {
         (words, 13.5, semi, lead), (words, 12.5, reg, trail), (words, 38.0, semi, lead), (words, 20.0, semi, lead),
         (words, 13.0, reg, lead), (words, 14.5, semi, lead), (words, 14.0, semi, trail), (words, 13.0, semi, mid),
         (icons, 15.0, reg, mid), (icons, 14.0, reg, mid), (icons, 21.0, reg, mid),
+        (words, 13.0, reg, mid), (icons, 10.0, reg, mid),
     ].into_iter().map(|(name, size, weight, align)| {
         let t = f.CreateTextFormat(name, None, weight, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, w!("vi-VN"))?;
         t.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;

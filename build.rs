@@ -26,6 +26,16 @@ unsafe fn bytes(b: *mut Blob) -> Vec<u8> {
 }
 
 fn main() {
+    println!("cargo:rerun-if-changed=assets");
+    // Điền phiên bản và đường dẫn vào app.rc rồi mới biên dịch.
+    let v = env::var("CARGO_PKG_VERSION").unwrap();
+    let assets = Path::new(&env::var("CARGO_MANIFEST_DIR").unwrap()).join("assets").display().to_string().replace('\\', "/");
+    let rc = fs::read_to_string("assets/app.rc").unwrap()
+        .replace("@ASSETS@", &assets).replace("@COMMAS@", &format!("{},0", v.replace('.', ","))).replace("@VERSION@", &v);
+    let file = Path::new(&env::var("OUT_DIR").unwrap()).join("app.rc");
+    fs::write(&file, rc).unwrap();
+    embed_resource::compile(&file, embed_resource::NONE).manifest_required().unwrap();
+
     println!("cargo:rerun-if-changed=shaders/glass.hlsl");
     let src = fs::read("shaders/glass.hlsl").unwrap();
     let out = env::var("OUT_DIR").unwrap();
