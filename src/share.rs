@@ -1,8 +1,10 @@
 //! Kéo thả lên đảo: chọn nơi gửi, chọn người nhận, và khay giữ tạm.
 use super::*;
+use crate::mail::Mail;
 use crate::apps::{Ask, Got as Shown, Shell};
 use crate::chat::{zalo_window, Chat, Got, Person, Site};
 use crate::gpu::{Bitmap, Font};
+use crate::logo::{self, Logos};
 use crate::shelf::{Item, Shelf};
 use crate::strip::{Cell as Choice, Face, Strip};
 use crate::ui::{Say, Tile, DONE, SEND, TRAY, WARN};
@@ -13,19 +15,28 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 enum Pick { Keep, Open, Save, Messenger, Zalo, Gmail, Copy, Remove }
 
 /// Việc đã nhờ tiến trình gửi tin, theo thứ tự.
-enum Asked { Check, People(Site), Send(Vec<Item>, String) }
+pub enum Asked { Check, People(Site), Send(Vec<Item>, String),
+    /// Trả lời một tin, theo tên người nhận.
+    Reply(String),
+    /// Đọc nội dung của những tin mới chỉ biết tên người gửi.
+    Peek(Vec<Mail>),
+    /// Mở cuộc trò chuyện; không được thì mở địa chỉ này.
+    Show(Option<String>) }
 
 pub struct Share {
     shelf: Shelf,
     chat: Chat,
     asked: VecDeque<Asked>,
-    shell: Shell,
+    pub shell: Shell,
     /// Thứ đang chờ chọn nơi gửi. Rỗng khi còn đang kéo, vì chưa được thả thì chưa có nội dung.
     held: Vec<Item>,
     picks: Vec<Pick>,
     /// Đang ở bước chọn người, và những người lần trước đã đọc được.
     choosing: Option<Site>,
     people: HashMap<char, Vec<Person>>,
+    /// Ảnh đại diện của họ, theo mã.
+    photos: HashMap<(char, String), Bitmap>,
+    pub logos: Logos,
     zalo: Option<HWND>,
     /// Ảnh nhỏ của từng mục, kèm điểm ảnh gốc để vẽ hình bay theo chuột.
     pics: HashMap<PathBuf, Option<(Bitmap, crate::apps::Icon)>>,
@@ -33,10 +44,13 @@ pub struct Share {
     /// Nơi lưu thay cho thư mục thật khi chạy thử.
     test: Option<PathBuf>,
     /// Zalo cũng là cửa sổ giả.
-    fake: bool,
+    pub fake: bool,
 }
 
 impl Share {
+    /// Không có yêu cầu nào đang chờ trả lời.
+    pub fn free(&self) -> bool { self.asked.is_empty() }
+
     pub fn new(touch: HWND, dir: &std::path::Path, debug: bool) -> Self {
         let shelf = Shelf::load(dir);
         if let Err(e) = crate::shelf::listen(touch, shelf.folder()) { log::line(&format!("Không nhận được kéo thả: {e}")); }
@@ -44,22 +58,29 @@ impl Share {
         let fake = host.is_some();
         Self {
             shelf, fake, chat: Chat::new(touch, WM_CHAT, host), asked: VecDeque::new(), shell: Shell::new(touch, WM_CHAT),
-            held: Vec::new(), picks: Vec::new(), choosing: None, people: HashMap::new(), zalo: None, pics: HashMap::new(), saved: channel(),
+            held: Vec::new(), picks: Vec::new(), choosing: None, people: HashMap::new(), photos: HashMap::new(), logos: Logos::default(), zalo: None, pics: HashMap::new(), saved: channel(),
             test: debug.then(|| dir.join("saved")),
         }
     }
     /// Ảnh nhỏ thuộc về thiết bị đồ hoạ cũ.
-    pub fn forget_pics(&mut self) { self.pics.clear(); }
+    pub fn forget_pics(&mut self) { self.pics.clear(); self.photos.clear(); self.logos.forget(); }
+    /// Ảnh đại diện của người có tên này, nếu chỉ có một người như vậy.
+    pub fn photo(&self, on: Site, name: &str) -> Option<Bitmap> {
+        let all = self.people.get(&on.key())?;
+        let only = |ok: &dyn Fn(&&Person) -> bool| { let mut v = all.iter().filter(ok); v.next().filter(|p| !p.twin && v.next().is_none()) };
+        let p = only(&|p| p.name == name).or_else(|| only(&|p| chat::goes_by(&p.name, name)))?;
+        self.photos.get(&(on.key(), p.id.clone())).cloned()
+    }
 }
 
 /// Màu ổn định cho từng người.
-fn tint(id: &str) -> [f32; 3] {
+pub fn tint(id: &str) -> [f32; 3] {
     const C: [[f32; 3]; 6] = [[0.36, 0.45, 0.95], [0.80, 0.33, 0.62], [0.16, 0.60, 0.52], [0.86, 0.45, 0.20], [0.52, 0.36, 0.88], [0.20, 0.55, 0.80]];
     C[id.bytes().fold(7usize, |h, b| h.wrapping_mul(31).wrapping_add(b as usize)) % C.len()]
 }
 
 /// Chữ cái đầu của từ đầu và từ cuối trong tên.
-fn initials(name: &str) -> String {
+pub fn initials(name: &str) -> String {
     let w: Vec<char> = name.split_whitespace().filter_map(|w| w.chars().find(|c| c.is_alphanumeric())).collect();
     match w.as_slice() { [] => "?".into(), [a] => a.to_uppercase().collect(), [a, .., b] => a.to_uppercase().chain(b.to_uppercase()).collect() }
 }
@@ -73,6 +94,51 @@ impl App {
         self.hud = Some((Compact::Note, Instant::now() + Duration::from_secs_f32(secs)));
         self.sync();
         self.retarget();
+    }
+
+    /// Logo của một ứng dụng, rộng `size` (96 DPI). Chưa có thì màn hình được vẽ lại khi nó tới.
+    pub fn logo(&mut self, key: &str, size: f32) -> Option<Bitmap> {
+        let px = (size * self.screen.scale).round() as u32;
+        self.share.logos.get(&self.gpu, &mut self.share.shell, key, px, size > logo::SMALL)
+    }
+
+    /// Logo của ứng dụng đang phát nhạc.
+    pub fn find_player(&mut self) {
+        let Some(app) = self.ui.track.as_ref().map(|t| t.app.clone()).filter(|a| !a.is_empty()) else { self.ui.player = None; return };
+        // Ứng dụng cũ khai tên file chạy thay cho mã: tìm đúng file đó trong các cửa sổ đang mở.
+        let key = if app.to_lowercase().ends_with(".exe") {
+            let name = format!("\\{}", app.to_lowercase());
+            crate::apps::windows(&mut HashMap::new()).into_iter().find(|w| w.1.exe.ends_with(&name)).map(|w| w.1.exe)
+        } else { Some(format!("shell:AppsFolder\\{app}")) };
+        self.ui.player = key.and_then(|k| self.logo(&k, logo::SMALL));
+    }
+
+    /// Nơi lấy logo của từng ô chọn; None là việc của chính đảo.
+    fn pick_logo(&self, p: Pick) -> Option<String> {
+        Some(match p {
+            Pick::Messenger => logo::MESSENGER.into(),
+            Pick::Gmail => logo::GMAIL.into(),
+            Pick::Zalo => logo::ZALO.into(),
+            Pick::Save => "shell:Downloads".into(),
+            // Biểu tượng loại tệp, cho biết ứng dụng nào sẽ mở nó.
+            Pick::Open => self.share.held.first().filter(|i| i.text.is_none())?.path.display().to_string(),
+            Pick::Keep | Pick::Copy | Pick::Remove => return None,
+        })
+    }
+
+    /// Đưa các logo đã có vào hàng chọn đang mở.
+    fn dress(&mut self) {
+        if self.share.choosing.is_some() || self.ui.strip.is_none() { return; }
+        for (n, p) in self.share.picks.clone().into_iter().enumerate() {
+            let Some(b) = self.pick_logo(p).and_then(|k| self.logo(&k, logo::BIG)) else { continue };
+            if let Some(c) = self.ui.strip.as_mut().and_then(|s| s.cell(n)) { c.face = Face::Logo(b); }
+        }
+        self.dirty = true;
+    }
+
+    pub fn ask_chat(&mut self, a: Asked, f: impl FnOnce(&mut Chat)) {
+        self.share.asked.push_back(a);
+        f(&mut self.share.chat);
     }
 
     fn open_strip(&mut self, title: String, cells: Vec<Choice>) {
@@ -121,6 +187,7 @@ impl App {
         share.asked.push_back(Asked::Check);
         share.chat.check();
         self.open_strip(title, cells);
+        self.dress();
     }
 
     pub fn point(&mut self, at: Option<(f32, f32)>) {
@@ -239,7 +306,8 @@ impl App {
 
     fn faces(&self, on: Site) -> Vec<Choice> {
         self.crowd(on).iter().map(|p| {
-            let mut c = Choice::new(&p.name, Face::Word(initials(&p.name)), tint(&p.id));
+            let face = match self.share.photos.get(&(on.key(), p.id.clone())) { Some(b) => Face::Photo(b.clone()), None => Face::Word(initials(&p.name)) };
+            let mut c = Choice::new(&p.name, face, tint(&p.id));
             if p.twin { c.why = Some("Có người trùng tên, hãy gửi trong Zalo".into()); }
             c
         }).collect()
@@ -315,6 +383,7 @@ impl App {
         }
         while let Some(g) = self.share.shell.next() {
             match g {
+                Shown::Icon(path, _, i) if self.share.logos.got(&self.gpu, &path, i.as_ref()) => { self.dress(); self.find_player(); self.mail_changed(); }
                 Shown::Icon(path, _, Some(i)) => {
                     let pic = self.gpu.bitmap(i.w, i.h, &i.px).map(|b| (b, i));
                     if let Some(p) = self.share.pics.get_mut(&PathBuf::from(path)) { *p = pic; }
@@ -350,12 +419,23 @@ impl App {
                     self.dirty = true;
                 }
             }
-            (Asked::People(on), Got::People(v)) => {
+            (Asked::People(on), Got::People(v, faces)) => {
                 let new = v != self.crowd(on);
+                self.share.photos.retain(|k, _| k.0 != on.key() || v.iter().any(|p| p.id == k.1));
+                let mut seen = false;
+                for (p, f) in v.iter().zip(faces) {
+                    let Some(b) = f.and_then(|f| self.gpu.bitmap(f.w, f.h, &f.px)) else { continue };
+                    seen |= self.share.photos.insert((on.key(), p.id.clone()), b).is_none();
+                }
                 self.share.people.insert(on.key(), v);
                 if self.share.choosing != Some(on) || !self.opened { return; }
                 let (title, faces) = (format!("{}: gửi “{}” tới", on.name(), shelf::title(&self.share.held)), self.faces(on));
-                if let Some(s) = self.ui.strip.as_mut().filter(|_| new) { s.title = title; s.fill(faces); }
+                if let Some(s) = &mut self.ui.strip {
+                    s.title = title;
+                    // Cùng những người đó thì chỉ thay ảnh, hàng không trượt vào lại từ đầu.
+                    if new { s.fill(faces); } else if seen { for (n, f) in faces.into_iter().enumerate() { if let Some(c) = s.cell(n) { c.face = f.face; } } }
+                }
+                self.dirty = true;
                 self.wake();
             }
             (Asked::People(on), Got::Failed(why)) => {
@@ -364,6 +444,11 @@ impl App {
                 if let (Site::Zalo, Some(h)) = (on, self.share.zalo) { return self.hand_to_zalo(h); }
                 self.say(WARN, &why, true, 5.0);
             }
+            (Asked::Reply(name), Got::Sent) => self.replied(&name, None),
+            (Asked::Reply(name), Got::Failed(why)) => self.replied(&name, Some(why)),
+            (Asked::Peek(m), Got::Unread(v)) => self.peeked(m, Ok(v)),
+            (Asked::Peek(m), Got::Failed(why)) => self.peeked(m, Err(why)),
+            (Asked::Show(Some(url)), Got::Failed(_)) => self.open_path(url),
             (Asked::Send(_, name), Got::Sent) => self.say(DONE, &format!("Đã gửi tới {name}"), false, 2.6),
             (Asked::Send(items, _), Got::Failed(why)) => {
                 log::line(&format!("Chưa gửi được: {why}"));

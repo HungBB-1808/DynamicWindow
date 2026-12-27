@@ -28,12 +28,13 @@ Cài đặt và nhật ký lỗi nằm ở `%APPDATA%\DynamicWindows`. Nhật k�
 
 ## Thanh ứng dụng
 
-Mặc định tắt. Bật trong cài đặt, chọn **Luôn hiện** hoặc **Tự ẩn** (chạm mép dưới màn hình để hiện). Khi bật, taskbar của Windows được cất đi.
+Bật sẵn, thay cho taskbar của Windows. Trong cài đặt có thể chọn **Luôn hiện**, **Tự ẩn** (chạm mép dưới màn hình để hiện) hoặc **Tắt** để dùng lại taskbar.
 
 - Lấy sẵn các ứng dụng đã ghim trên taskbar, đúng thứ tự. Kéo để đổi chỗ, bấm chuột phải để ghim, bỏ ghim, chọn cửa sổ.
 - Bấm để mở, chuyển tới hoặc thu nhỏ. Bấm chuột giữa để mở thêm cửa sổ.
 - Kính lúp: tìm ứng dụng, không cần gõ dấu, hiểu chữ cái đầu (`vsc`) và tên tiếng Việt của ứng dụng có sẵn.
-- Hai nút bên phải mở bảng Wi-Fi, âm thanh, pin và bảng thông báo của Windows.
+- Nút mạng, Bluetooth, âm lượng ở bên phải mở **bảng điều khiển nhanh**: bật tắt Wi-Fi và Bluetooth, chọn mạng, chỉnh âm lượng và độ sáng, chiếu hình, chụp hình, gọi lại taskbar trong 20 giây để dùng biểu tượng ẩn. Danh sách mạng và thiết bị là bảng của Windows.
+- Nút chuông mở bảng thông báo của Windows.
 - Bấm chuột phải vào chỗ trống: tạm hiện taskbar Windows, ví dụ để dùng biểu tượng ở khay hệ thống.
 
 Taskbar được trả lại khi thoát hoặc tắt thanh. Một tiến trình canh gác nhỏ trả lại taskbar nếu chương trình bị tắt ngang.
@@ -47,9 +48,26 @@ Kéo file, ảnh trên trang web hoặc đoạn chữ vào đảo. Hàng biểu 
 - **Gmail:** mở sẵn thư mới, nội dung đã chép, bạn nhấn Ctrl+V để đính kèm.
 - **Lưu về máy:** ảnh vào thư mục Ảnh, thứ khác vào Tải xuống. **Sao chép:** đưa vào clipboard.
 
-Messenger cần một thẻ `facebook.com/messages` đang mở trong Edge, Chrome, Brave, Cốc Cốc, Vivaldi hoặc Opera. Zalo cần bản cài trên máy đang mở (thu nhỏ cũng được, ẩn xuống khay thì không).
+Messenger cần Facebook hoặc Messenger đang mở trong Edge, Chrome, Brave, Cốc Cốc, Vivaldi hoặc Opera. Zalo cần bản cài trên máy đang mở (thu nhỏ cũng được, ẩn xuống khay thì không). Khi không có trang tin nhắn nào dùng được mà không đụng tới thẻ bạn đang xem, đảo mở một cửa sổ Messenger riêng bằng chính trình duyệt đó: cửa sổ vô hình, không có trên taskbar, và tự đóng sau khi gửi.
 
 Đảo đọc danh sách trò chuyện đang hiện để lấy tên, không lưu lại và không gửi đi đâu. Nó chỉ nhấn gửi khi cửa sổ, người nhận ở đầu khung chat và ô đang gõ đều khớp với người đã chọn. Nếu không chắc, hoặc ô chat đang có tin viết dở, nó dừng lại và giữ nội dung trên khay. Zalo không cho biết mã của từng người, nên các cuộc trò chuyện trùng tên không chọn được. Việc gửi chạy ngầm khoảng 2–3 giây: cửa sổ được làm trong suốt trong lúc đó rồi trả về đúng chỗ cũ, nên bạn không thấy nó mở ra. Trong lúc ấy nó vẫn giữ bàn phím; nếu bạn gõ phím, đảo dừng lại và không gửi. Đảo chỉ đếm là có phím được gõ, không xem là phím gì. Nội dung gửi có đi qua clipboard. Mở khung chat có thể làm người kia thấy "Đã xem".
+
+## Tin nhắn đến
+
+Tin mới bung ra thành thẻ khoảng 3 giây rồi thu lại, sau đó còn số tin chưa đọc. Rê chuột vào thẻ là có ô trả lời, Enter để gửi. Bấm vào thẻ để mở đúng cuộc trò chuyện. Tin của cùng một người được gom vào một mục; bấm mũi tên hướng xuống để xổ ra tối đa 5 tin gần nhất. Bấm đảo rồi bấm số tin để xem lại 5 người nhắn gần nhất (Esc để thôi trả lời).
+
+- Ứng dụng nhắn tin phải đang mở. Đảo lấy tin theo bốn đường, đường nào có trước thì dùng, không báo trùng:
+  - thông báo của Windows, vốn được bật sẵn;
+  - cửa sổ báo tin do Zalo hoặc trình duyệt tự vẽ ở góc màn hình;
+  - trang Messenger đang hiện mà bạn đang dùng cửa sổ khác: đảo đọc các dòng chưa đọc trong danh sách trò chuyện;
+  - tiêu đề thẻ của Facebook hoặc Messenger khi thẻ đó đang khuất: chỉ biết ai nhắn, nên đảo đọc thêm nội dung như nói ở dưới.
+- Không phải cài đặt gì để đọc được tin Messenger: trang chưa được phép gửi thông báo thì đảo tự đọc nội dung và ảnh trong một cửa sổ vô hình của chính trình duyệt đó, không mở cuộc trò chuyện nào, rồi đóng lại. Việc này mất khoảng 3 giây, chờ lúc bạn ngơi tay, và tắt được trong Cài đặt. Nếu bạn cho phép `facebook.com` gửi thông báo trong trình duyệt thì tin tới nhanh hơn, và không sót khi một người nhắn liên tiếp.
+- Ứng dụng khác (Telegram, WhatsApp, Teams, Discord, X, Slack, Viber, LINE...) được nhận qua thông báo của Windows. Ứng dụng lạ cũng được nhận nếu thông báo của nó có ô trả lời. Trả lời ngay trên đảo được khi chính ứng dụng đặt ô trả lời trong thông báo và cho gọi lại; không thì bấm vào để mở ứng dụng.
+- WhatsApp, Discord, Instagram, Teams, Telegram và trang tin nhắn của X mở ở thẻ khuất: đảo báo số tin chưa đọc theo tiêu đề thẻ.
+- Trình duyệt đang thu nhỏ mà Facebook lại ở thẻ khuất thì chỉ còn đường thông báo.
+- Ảnh đại diện được chụp từ chính cửa sổ đang hiện người đó, hoặc lấy từ thông báo; không tải gì từ mạng. Không có ảnh thì đảo hiện chữ cái đầu của tên.
+- Nội dung tin và ảnh đại diện chỉ nằm trong bộ nhớ, không ghi ra đĩa hay nhật ký. Tắt được trong cài đặt.
+- Windows không báo cho ứng dụng thường khi có tin mới, nên đảo hỏi mỗi giây (khoảng 1 ms CPU mỗi lần). Để biết trang web nào gửi thông báo, đảo đọc đúng dòng của thông báo đó trong kho thông báo của Windows trên máy; kho này không có tài liệu chính thức nên có thể ngừng hoạt động sau một bản cập nhật.
 
 ## Hai loại kính
 
@@ -78,7 +96,12 @@ Tắt "Transparency effects" hoặc "Animation effects" trong Cài đặt Window
 | `src/share.rs` | Kéo thả: chọn nơi gửi, người nhận |
 | `src/shelf.rs` | Nhận và trả nội dung kéo thả, khay giữ tạm, clipboard |
 | `src/strip.rs` | Hàng biểu tượng trượt theo chuột |
+| `src/mail.rs`, `src/origin.rs`, `src/popup.rs`, `src/reply.rs` | Tin nhắn đến, trang web đã gửi, cửa sổ báo tin tự vẽ, và ô gõ trả lời |
+| `src/logo.rs`, `src/face.rs` | Logo ứng dụng, ảnh đại diện |
 | `src/chat.rs` | Gửi qua Messenger, Zalo đang mở (tiến trình phụ `--chat`) |
+| `src/answer.rs` | Trả lời hoặc mở tin qua chính thông báo của ứng dụng |
+| `src/quick.rs` | Bảng điều khiển nhanh: Wi-Fi, Bluetooth, âm lượng, độ sáng |
+| `src/own.rs` | Cửa sổ Messenger riêng, vô hình |
 | `src/helper.rs` | Tiến trình phụ dùng chung |
 | `src/taskbar.rs` | Cất và trả taskbar của Windows (tiến trình canh gác `--guard`) |
 | `src/capture.rs` | Chụp nền cho kính lỏng |
@@ -94,3 +117,5 @@ Bản thử không đụng tới taskbar thật, trừ khi đặt biến môi tr
 ## Giấy phép
 
 [MIT](LICENSE)
+
+Tên và logo Messenger, Facebook, Gmail, Zalo thuộc về chủ sở hữu của chúng, chỉ dùng để chỉ đúng ứng dụng đó. Dự án này không liên kết với các công ty ấy. Nét vẽ logo Messenger và Facebook lấy từ [Simple Icons](https://github.com/simple-icons/simple-icons).

@@ -17,13 +17,13 @@ use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 const W: f32 = 780.0;
-const H: f32 = 522.0;
+const H: f32 = 570.0;
 const EDGE: f32 = 24.0;
 const COL: f32 = (W - EDGE * 2.0 - 16.0) / 2.0;
 const ROW: f32 = 48.0;
 const HEAD: f32 = 34.0;
 const TOP: f32 = 14.0;
-const SYSTEM: f32 = TOP + HEAD + ROW * 6.0 + 12.0;
+const SYSTEM: f32 = TOP + HEAD + ROW * 7.0 + 12.0;
 const STYLE: WINDOW_STYLE = WINDOW_STYLE(WS_CAPTION.0 | WS_SYSMENU.0 | WS_MINIMIZEBOX.0);
 
 pub enum Ev { Move(i32, i32), Leave, Click(i32, i32), Key(u16), Dpi(RECT), Paint, Close }
@@ -54,7 +54,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
-pub enum Item { Glass, Dock, Size, Align, Gap, Monitor, Music, Levels, Timer, Battery, Fullscreen, Droplet, Autostart, Log, Reset }
+pub enum Item { Glass, Dock, Size, Align, Gap, Monitor, Music, Levels, Timer, Battery, Mail, Peek, Fullscreen, Droplet, Autostart, Log, Reset }
 
 #[derive(Clone, PartialEq, Debug)]
 enum Kind {
@@ -90,12 +90,14 @@ fn rows(c: &Config, f: &Facts) -> Vec<Row> {
         (Item::Align, "Vị trí", Choice(&["Trái", "Giữa", "Phải"], align)),
         (Item::Gap, "Cách mép trên", Step(format!("{}", c.gap))),
         (Item::Monitor, "Màn hình", Step(monitor.into())),
+        (Item::Peek, "Tự đọc nội dung tin Messenger", Toggle(c.peek)),
     ];
     let right = [
         (Item::Music, "Nhạc đang phát", Toggle(c.music)),
         (Item::Levels, "Âm lượng và độ sáng", Toggle(c.levels)),
         (Item::Timer, "Hẹn giờ", Toggle(c.timer)),
         (Item::Battery, "Pin", Toggle(c.battery)),
+        (Item::Mail, "Tin nhắn đến", Toggle(c.mail)),
         (Item::Fullscreen, "Tự ẩn khi có ứng dụng toàn màn hình", Toggle(c.fullscreen)),
         (Item::Droplet, "Kéo đảo lên thành giọt nước", Toggle(c.droplet)),
     ];
@@ -154,6 +156,8 @@ fn act(item: Item, part: usize, c: &Config, f: &Facts) -> Option<Action> {
         Item::Levels => n.levels ^= true,
         Item::Timer => n.timer ^= true,
         Item::Battery => n.battery ^= true,
+        Item::Mail => n.mail ^= true,
+        Item::Peek => n.peek ^= true,
         Item::Fullscreen => n.fullscreen ^= true,
         Item::Droplet => n.droplet ^= true,
         Item::Autostart => return Some(Action::Autostart(!f.autostart)),
@@ -321,7 +325,7 @@ impl Window {
 
     fn paint(&self, g: &Painter, p: &Palette, rows: &[Row]) {
         g.from_left();
-        for (x, y, n, title) in [(EDGE, TOP, 6.0, "Giao diện"), (EDGE + COL + 16.0, TOP, 6.0, "Hiện trên đảo"), (EDGE, SYSTEM, 1.0, "Hệ thống"), (EDGE + COL + 16.0, SYSTEM, 1.0, "")] {
+        for (x, y, n, title) in [(EDGE, TOP, 7.0, "Giao diện"), (EDGE + COL + 16.0, TOP, 7.0, "Hiện trên đảo"), (EDGE, SYSTEM, 1.0, "Hệ thống"), (EDGE + COL + 16.0, SYSTEM, 1.0, "")] {
             g.text(title, Font::BodyBold, R { x: x + 4.0, y, w: COL, h: HEAD - 4.0 }, p.text, 0.95);
             g.rrect(R { x, y: y + HEAD, w: COL, h: n * ROW }, 10.0, p.card.0, p.card.1);
         }

@@ -24,6 +24,8 @@ pub const ART: u32 = 144;
 pub struct Track {
     pub title: String,
     pub artist: String,
+    /// Mã của ứng dụng đang phát.
+    pub app: String,
     pub playing: bool,
     /// Ảnh bìa ART x ART, BGRA đã nhân alpha.
     pub art: Option<Arc<Vec<u8>>>,
@@ -146,10 +148,10 @@ fn read(s: &Session, keep: Option<&Track>, old: Option<&Track>, raw: &mut Vec<u8
     let p = s.TryGetMediaPropertiesAsync()?.join()?;
     let art = match p.Thumbnail().and_then(|t| bytes(&t)) {
         Ok(b) if b == *raw && old.is_some_and(|o| o.art.is_some()) => old.and_then(|o| o.art.clone()),
-        Ok(b) => { let a = decode(&b).ok().map(Arc::new); *raw = b; a }
+        Ok(b) => { let a = decode(&b, ART).ok().map(Arc::new); *raw = b; a }
         Err(_) => { raw.clear(); None }
     };
-    Ok(Track { title: p.Title()?.to_string(), artist: p.Artist()?.to_string(), playing, art, length, position, at })
+    Ok(Track { title: p.Title()?.to_string(), artist: p.Artist()?.to_string(), app: s.SourceAppUserModelId().map(|a| a.to_string()).unwrap_or_default(), playing, art, length, position, at })
 }
 
 fn bytes(r: &IRandomAccessStreamReference) -> Result<Vec<u8>> {
@@ -162,7 +164,7 @@ fn bytes(r: &IRandomAccessStreamReference) -> Result<Vec<u8>> {
 }
 
 /// Giải mã, cắt vuông ở giữa và thu nhỏ.
-fn decode(data: &[u8]) -> Result<Vec<u8>> {
+pub fn decode(data: &[u8], side: u32) -> Result<Vec<u8>> {
     unsafe {
         let f: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
         let st = f.CreateStream()?;
@@ -170,15 +172,15 @@ fn decode(data: &[u8]) -> Result<Vec<u8>> {
         let frame = f.CreateDecoderFromStream(&st, std::ptr::null(), WICDecodeMetadataCacheOnDemand)?.GetFrame(0)?;
         let (mut w, mut h) = (0, 0);
         frame.GetSize(&mut w, &mut h)?;
-        let side = w.min(h).max(1);
-        let (sw, sh) = ((w * ART).div_ceil(side), (h * ART).div_ceil(side));
+        let short = w.min(h).max(1);
+        let (sw, sh) = ((w * side).div_ceil(short), (h * side).div_ceil(short));
         let sc = f.CreateBitmapScaler()?;
         sc.Initialize(&frame, sw, sh, WICBitmapInterpolationModeFant)?;
         let cv = f.CreateFormatConverter()?;
         cv.Initialize(&sc, &GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom)?;
-        let mut out = vec![0; (ART * ART * 4) as usize];
-        let rc = WICRect { X: ((sw - ART) / 2) as i32, Y: ((sh - ART) / 2) as i32, Width: ART as i32, Height: ART as i32 };
-        cv.cast::<IWICBitmapSource>()?.CopyPixels(&rc, ART * 4, &mut out)?;
+        let mut out = vec![0; (side * side * 4) as usize];
+        let rc = WICRect { X: ((sw - side) / 2) as i32, Y: ((sh - side) / 2) as i32, Width: side as i32, Height: side as i32 };
+        cv.cast::<IWICBitmapSource>()?.CopyPixels(&rc, side * 4, &mut out)?;
         Ok(out)
     }
 }

@@ -38,6 +38,10 @@ pub struct Config {
     pub levels: bool,
     pub timer: bool,
     pub battery: bool,
+    /// Hiện tin nhắn đến, lấy từ thông báo của Windows.
+    pub mail: bool,
+    /// Tự đọc nội dung tin Messenger khi trình duyệt chưa được phép gửi thông báo.
+    pub peek: bool,
     pub fullscreen: bool,
     /// Cho phép kéo đảo lên thành giọt nước, và hiện có đang là giọt nước không.
     pub droplet: bool,
@@ -46,8 +50,8 @@ pub struct Config {
 
 impl Default for Config {
     fn default() -> Self {
-        Self { glass: Glass::Auto, dock: Dock::Off, size: 100, align: Align::Center, gap: 8, monitor: String::new(),
-            music: true, levels: true, timer: true, battery: true, fullscreen: true, droplet: true, dropped: false }
+        Self { glass: Glass::Auto, dock: Dock::Show, size: 100, align: Align::Center, gap: 8, monitor: String::new(),
+            music: true, levels: true, timer: true, battery: true, mail: true, peek: true, fullscreen: true, droplet: true, dropped: false }
     }
 }
 
@@ -55,13 +59,15 @@ impl Config {
     /// Dòng lạ hoặc giá trị sai thì bỏ qua và dùng mặc định, để file hỏng không làm app chết.
     pub fn parse(text: &str) -> Self {
         let mut c = Self::default();
+        let mut old = true;
         for l in text.lines() {
             let Some((k, v)) = l.split_once('=') else { continue };
             let v = v.trim();
             let flag = |old: bool| match v { "1" => true, "0" => false, _ => old };
             match k.trim() {
                 "glass" => c.glass = match v { "liquid" => Glass::Liquid, "frosted" => Glass::Frosted, _ => Glass::Auto },
-                "dock" => c.dock = match v { "show" => Dock::Show, "hide" => Dock::Hide, _ => Dock::Off },
+                "dock" => c.dock = match v { "off" => Dock::Off, "hide" => Dock::Hide, _ => Dock::Show },
+                "v" => old = false,
                 "align" => c.align = match v { "left" => Align::Left, "right" => Align::Right, _ => Align::Center },
                 "size" => if let Some(s) = v.parse().ok().filter(|s| SIZES.contains(s)) { c.size = s; },
                 "gap" => if let Ok(g) = v.parse::<u32>() { c.gap = g.min(MAX_GAP); },
@@ -70,12 +76,16 @@ impl Config {
                 "levels" => c.levels = flag(c.levels),
                 "timer" => c.timer = flag(c.timer),
                 "battery" => c.battery = flag(c.battery),
+                "mail" => c.mail = flag(c.mail),
+                "peek" => c.peek = flag(c.peek),
                 "fullscreen" => c.fullscreen = flag(c.fullscreen),
                 "droplet" => c.droplet = flag(c.droplet),
                 "dropped" => c.dropped = flag(c.dropped),
                 _ => {}
             }
         }
+        // Bản đầu để thanh ứng dụng tắt sẵn, nên "off" trong file cũ không phải do người dùng chọn.
+        if old && c.dock == Dock::Off { c.dock = Dock::Show; }
         c
     }
 
@@ -83,8 +93,8 @@ impl Config {
         let glass = match self.glass { Glass::Auto => "auto", Glass::Liquid => "liquid", Glass::Frosted => "frosted" };
         let dock = match self.dock { Dock::Off => "off", Dock::Show => "show", Dock::Hide => "hide" };
         let align = match self.align { Align::Left => "left", Align::Center => "center", Align::Right => "right" };
-        format!("glass={glass}\ndock={dock}\nsize={}\nalign={align}\ngap={}\nmonitor={}\nmusic={}\nlevels={}\ntimer={}\nbattery={}\nfullscreen={}\ndroplet={}\ndropped={}\n",
-            self.size, self.gap, self.monitor, self.music as u8, self.levels as u8, self.timer as u8, self.battery as u8, self.fullscreen as u8,
+        format!("v=2\nglass={glass}\ndock={dock}\nsize={}\nalign={align}\ngap={}\nmonitor={}\nmusic={}\nlevels={}\ntimer={}\nbattery={}\nmail={}\npeek={}\nfullscreen={}\ndroplet={}\ndropped={}\n",
+            self.size, self.gap, self.monitor, self.music as u8, self.levels as u8, self.timer as u8, self.battery as u8, self.mail as u8, self.peek as u8, self.fullscreen as u8,
             self.droplet as u8, self.dropped as u8)
     }
 
@@ -146,7 +156,7 @@ mod tests {
     #[test]
     fn survives_a_round_trip() {
         let c = Config { glass: Glass::Frosted, dock: Dock::Hide, size: 115, align: Align::Right, gap: 3, monitor: r"\\?\DISPLAY#X=1".into(),
-            music: false, levels: false, timer: true, battery: false, fullscreen: false, droplet: false, dropped: true };
+            music: false, levels: false, timer: true, battery: false, mail: false, peek: false, fullscreen: false, droplet: false, dropped: true };
         assert_eq!(Config::parse(&c.text()), c);
     }
 
@@ -155,5 +165,6 @@ mod tests {
         assert_eq!(Config::parse(""), Config::default());
         assert_eq!(Config::parse("size=9999\nglass=??\nmusic=maybe\n\0\u{fffd}garbage\ngap=-4"), Config::default());
         assert_eq!(Config::parse("gap=500").gap, MAX_GAP);
+        assert_eq!((Config::parse("dock=off").dock, Config::parse("v=2\ndock=off").dock, Config::parse("dock=hide").dock), (Dock::Show, Dock::Off, Dock::Hide));
     }
 }

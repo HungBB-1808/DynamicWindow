@@ -4,16 +4,25 @@
 //! viên thuốc để nhận chuột. Khi đứng yên, vòng lặp ngủ hẳn, không vẽ gì.
 #![windows_subsystem = "windows"]
 
+mod answer;
 mod apps;
 mod capture;
 mod chat;
 mod config;
 mod dock;
+mod face;
 mod gpu;
 mod helper;
 mod launcher;
 mod log;
+mod logo;
+mod mail;
 mod media;
+mod origin;
+mod own;
+mod popup;
+mod quick;
+mod reply;
 mod settings;
 mod share;
 mod shelf;
@@ -41,12 +50,12 @@ use settings::{Action, Facts};
 use taskbar::Taskbar;
 use timer::Timer;
 use tray::Tray;
-use ui::{Compact, Hit, Model, DROP_H, DROP_W, OPEN_W, PRESETS};
+use ui::{Compact, Hit, Model, MAX_OPEN_H, DROP_H, DROP_W, OPEN_W, PRESETS};
 use windows::core::{w, Result, BOOL, HSTRING, PCWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::Media::Audio::{PlaySoundW, SND_ALIAS, SND_ASYNC};
-use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Ole::OleInitialize;
 use windows::Win32::System::Power::*;
@@ -65,7 +74,6 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 const IDLE_H: f32 = 34.0;
 /// Phần phồng thêm khi rê chuột tới.
 const SWELL: (f32, f32) = (12.0, 4.0);
-const MAX_OPEN_H: f32 = 332.0;
 /// Cách mép trái hoặc phải màn hình khi đảo không nằm giữa.
 const SIDE: f32 = 14.0;
 const OPEN_RADIUS: f32 = 38.0;
@@ -265,6 +273,8 @@ struct Pull {
 
 struct App {
     share: share::Share,
+    /// None khi người dùng tắt mục tin nhắn.
+    inbox: Option<mail::Inbox>,
     /// Chỗ vừa nhấn chuột, theo toạ độ của bảng.
     press_at: (f32, f32),
     view: HWND,
@@ -325,6 +335,8 @@ struct App {
     hidden: bool,
     watch: Option<HWINEVENTHOOK>,
     inside: bool,
+    /// Chỗ con trỏ đứng yên lúc thẻ báo tin bung ra.
+    still: Option<(i32, i32)>,
     opened: bool,
     /// Đã mở bảng từ lần dọn bộ nhớ đồ hoạ trước.
     used: bool,
@@ -491,23 +503,34 @@ impl App {
             Hit::Volume | Hit::Brightness => {}
             Hit::Cell(i) => self.choose(i),
             Hit::Item(_) | Hit::All => self.offer_stored(h),
+            Hit::Mail => self.open_mail(),
+            Hit::Letter(i) => self.show_mail(i),
+            Hit::Answer(i) => self.start_reply(i),
+            Hit::Fold(i) => self.ui.spread = if self.ui.spread == Some(i) { None } else { Some(i) },
+            Hit::Clear => self.clear_mail(),
+            Hit::Post => reply::submit(),
         }
         self.sync();
     }
 
-    fn set_open(&mut self, open: bool) {
+    fn set_open(&mut self, open: bool) { self.set_panel(open, false); }
+
+    /// `banner`: chỉ mở thẻ báo tin thay cho cả bảng.
+    fn set_panel(&mut self, open: bool, banner: bool) {
         self.opened = open;
         self.close_at = None;
         if self.ui.strip.is_some() { self.strip_closed(); }
         // Đang đóng thì giữ hàng biểu tượng tới khi đảo thu xong, để nó mờ đi chứ không biến mất.
-        if open { self.ui.strip = None; }
+        if open { (self.ui.strip, self.ui.mail_open, self.ui.banner, self.ui.wide, self.ui.spread) = (None, false, banner, false, None); }
         self.ui.hot = None;
         self.drag = None;
         if open {
+            // Mỗi lúc chỉ một nơi chụp được nền cho kính lỏng.
+            if !banner { if let Some(d) = &mut self.dock { d.panel = None; } }
             self.hud = None;
             self.release_at = None;
             self.ensure_capture();
-        }
+        } else { self.banner(); }
         self.retarget();
         self.sync();
     }
@@ -526,6 +549,8 @@ impl App {
         } else {
             self.show_windows(SW_SHOWNOACTIVATE);
             self.hide.to(0.0, 0.45, 0.78);
+            self.keep_mail();
+            self.banner();
             self.sync();
         }
         if !self.motion { self.hide.snap(); }
@@ -620,6 +645,11 @@ impl App {
         match e {
             Ev::Move(x, y) => {
                 if self.pull.is_some() { self.pull_to(y); if self.inside { return Ok(()); } }
+                if self.opened && self.ui.banner && !self.inside {
+                    let mut p = POINT::default();
+                    unsafe { let _ = GetCursorPos(&mut p); }
+                    if self.still == Some((p.x, p.y)) { return Ok(()); }
+                }
                 let (x, y) = self.local(x, y);
                 if let Some(h) = self.drag { self.slide(h, x); return Ok(()); }
                 if let (true, Some((h @ (Hit::Item(_) | Hit::All), _))) = (self.pressed, self.ui.hot) {
@@ -631,6 +661,7 @@ impl App {
                     self.release_at = None;
                     // Chuẩn bị ảnh nền ngay lúc rê chuột, để khi bấm không bị khựng.
                     self.ensure_capture();
+                    if self.opened && self.ui.banner { self.ui.wide = self.ui.mail.first().is_some_and(|m| m.answer); self.retarget(); }
                     if !self.opened { self.retarget(); }
                 }
                 if self.opened { self.point(Some((x, y))); }
@@ -699,15 +730,18 @@ impl App {
                 let changed = new != self.ui.volume;
                 self.ui.volume = new;
                 if changed && !ours { self.show_hud(Compact::Volume); }
+                self.tell_dock();
             }
             Ev::Device => {
                 if let Some(a) = &mut self.audio { a.rebind(); }
                 self.ui.volume = self.read_volume();
                 self.sync();
+                self.tell_dock();
             }
             Ev::Brightness(v) => {
                 let old = self.bright;
                 self.bright = Some(v);
+                self.tell_dock();
                 if !self.cfg.levels { return Ok(()); }
                 // Đang kéo thì số của mình mới hơn số Windows báo về.
                 let settle = self.bright_set + Duration::from_millis(800);
@@ -719,6 +753,7 @@ impl App {
             Ev::Media => {
                 let was = self.ui.track.as_ref().is_some_and(|t| t.playing);
                 self.ui.track = self.media.as_ref().and_then(|m| m.track());
+                self.find_player();
                 match &self.ui.track {
                     Some(t) if !t.playing => if was { self.resume_until = Some(Instant::now() + RESUME_FOR); },
                     _ => self.resume_until = None,
@@ -730,6 +765,7 @@ impl App {
             Ev::Menu => self.menu(),
             Ev::Clock => {
                 self.refresh();
+                if let Some(d) = &self.dock { d.refresh_net(); }
                 self.raise();
             }
             Ev::Power => { self.refresh(); self.glass_changed(); }
@@ -779,6 +815,7 @@ impl App {
         self.ui.hot = None;
         self.dirty = true;
         self.point(None);
+        if self.replying() { return; }
         if self.opened { self.close_at = Some(Instant::now() + if self.ui.strip.is_some() { CLOSE_CHOICE } else { CLOSE_AFTER }); } else { self.retarget(); }
     }
 
@@ -832,6 +869,7 @@ impl App {
             self.gpu = g;
             self.share.forget_pics();
             self.shelf_changed();
+            self.redo_faces();
         }
         unsafe { let _ = DestroyWindow(std::mem::replace(&mut self.view, view)); }
         self.screen = s;
@@ -856,14 +894,30 @@ impl App {
             match &mut self.taskbar { Some(t) => t.start(), None => self.taskbar = Some(Taskbar::hide(&self.dir)) }
         }
         match Dock::new(&self.gpu, self.spot(), self.cfg.dock == Bar::Hide, self.may_hide, &self.dir) {
-            Ok(d) => self.dock = Some(d),
+            Ok(d) => { self.dock = Some(d); self.tell_dock(); }
             // Không có thanh thì phải trả taskbar lại ngay.
             Err(e) => { self.taskbar = None; log::line(&format!("Không mở được thanh ứng dụng: {e}")); }
         }
     }
 
-    fn dock_event(&mut self, e: dock::Ev) {
-        match self.dock.as_mut().and_then(|d| d.handle(e)) {
+    /// Cho thanh ứng dụng biết mức âm lượng và độ sáng hiện giờ.
+    fn tell_dock(&mut self) {
+        let volume = self.audio.as_ref().and_then(|a| a.get());
+        if let Some(d) = &mut self.dock { d.levels(volume, self.bright); }
+    }
+
+    fn dock_event(&mut self, e: dock::Ev) { let a = self.dock.as_mut().and_then(|d| d.handle(e)); self.dock_action(a); }
+
+    fn dock_action(&mut self, a: Option<dock::Action>) {
+        match a {
+            Some(dock::Action::Volume(v)) => { if let Some(a) = &self.audio { a.set(v); } self.ui.volume = self.read_volume(); self.tell_dock(); }
+            Some(dock::Action::Mute) => { if let Some(a) = &self.audio { a.toggle_mute(); } self.ui.volume = self.read_volume(); self.tell_dock(); }
+            Some(dock::Action::Bright(b)) => if system::set_brightness(b).is_ok() {
+                self.bright_set = Instant::now();
+                self.bright = Some(b);
+                if self.cfg.levels { (self.ui.brightness, self.dirty) = (Some(b), true); }
+                self.tell_dock();
+            },
             Some(dock::Action::Settings) => self.open_settings(),
             Some(dock::Action::Peek) => {
                 if let Some(t) = &mut self.taskbar { t.peek(); }
@@ -954,6 +1008,7 @@ impl App {
         self.ui.brightness = self.bright.filter(|_| self.cfg.levels);
         if !self.cfg.levels { self.hud = None; }
         self.ui.show_timer = self.cfg.timer;
+        self.load_mail();
         if !self.cfg.timer { (self.ui.timer, self.time_up) = (Timer::Off, None); }
     }
 
@@ -965,9 +1020,10 @@ impl App {
         if self.hud.is_some_and(|(_, t)| now >= t) {
             // Còn đang rê chuột thì giữ kích thước phồng, chỉ đổi nội dung.
             self.hud = None;
+            self.banner();
             self.sync();
         }
-        if self.time_up.is_some_and(|t| now >= t) { self.time_up = None; self.sync(); }
+        if self.time_up.is_some_and(|t| now >= t) { self.time_up = None; self.banner(); self.sync(); }
         if self.ui.timer.running() && self.ui.timer.left(now).is_some_and(|l| l.is_zero()) {
             self.ui.timer = Timer::Off;
             self.time_up = Some(now + TIME_UP_FOR);
@@ -992,7 +1048,7 @@ impl App {
     /// Chờ bao lâu trước lần kiểm tra kế tiếp khi không có chuyển động.
     fn idle_wait(&self) -> u32 {
         let mut ms = INFINITE;
-        if self.cap.is_some() && self.opened { ms = 16; }
+        if self.cap.is_some() && self.opened || self.dock.as_ref().is_some_and(|d| d.panel.as_ref().is_some_and(|p| p.watching())) { ms = 16; }
         let end = match self.ui.timer { Timer::Running { end, .. } => Some(end), _ => None };
         for t in [self.close_at, self.release_at, self.hud.map(|h| h.1), self.time_up, self.tick, self.resume_until, self.peek_until, self.dock.as_ref().and_then(|d| d.deadline()), self.bright_late.map(|b| b.1), end].into_iter().flatten() {
             ms = ms.min(t.saturating_duration_since(Instant::now()).as_millis() as u32 + 1);
@@ -1018,7 +1074,7 @@ impl App {
                 for s in self.springs() { s.snap(); }
                 self.animating = false;
                 if let Some(s) = &mut self.ui.strip { s.snap(); }
-                if !self.opened { self.ui.strip = None; }
+                if !self.opened { (self.ui.strip, self.ui.mail_open, self.ui.banner, self.ui.wide, self.ui.spread) = (None, false, false, false, None); }
                 if self.hidden { self.show_windows(SW_HIDE); }
                 if !self.opened && !self.inside && (self.cap.is_some() || self.used) {
                     self.release_at = Some(Instant::now() + KEEP_CAPTURE);
@@ -1239,7 +1295,8 @@ fn run(debug: Option<PathBuf>, dir: PathBuf) -> Result<()> {
         let (time, date, battery, on_ac, _) = read_status();
         let audio = Audio::new(touch, WM_VOLUME, WM_DEVICE).ok();
         let ui = Model {
-            time, date, battery, track: None, volume: None, brightness: None,
+            mail: Vec::new(), unread: 0, mail_open: false, banner: false, wide: false, spread: None, answering: None,
+            time, date, battery, track: None, player: None, volume: None, brightness: None,
             timer: Timer::Off, show_timer: true, hot: None,
             say: ui::Say { icon: ui::DONE, text: String::new(), w: 0.0, bad: false }, shelf: Vec::new(), strip: None,
         };
@@ -1254,14 +1311,14 @@ fn run(debug: Option<PathBuf>, dir: PathBuf) -> Result<()> {
         chat::unveil_all();
         let share = share::Share::new(touch, &dir, debug.is_some());
         let mut app = App {
-            share, press_at: (0.0, 0.0),
+            share, inbox: None, press_at: (0.0, 0.0),
             dock: None, taskbar: None, peek_until: None, may_hide: debug.is_none() || std::env::var_os("DW_TASKBAR").is_some(),
             view, touch, screen, surface, gpu, cfg, dir, settings: None, facts: Facts { monitors: Vec::new(), autostart: false }, tray: Tray::new(touch, WM_TRAY),
             cap: None, cap_retry: now, ui, media, audio, on_ac, transparency, motion,
             w: Spring::at(IDLE_H), h: Spring::at(IDLE_H), open: Spring::at(0.0), liquid: Spring::at(0.0),
             hide: Spring::at(0.0), kind: Compact::Clock, was: Compact::Clock, fade: Spring::at(1.0), drop: Spring::at(0.0), pull: None, resume_until: None, hud: None, time_up: None,
             drag: None, pressed: false, bright: None, bright_set: now - Duration::from_secs(5), bright_late: None, wheel: 0, tick: None, hidden: false, watch: None,
-            inside: false, opened: false, used: false, close_at: None, release_at: None, last: now, animating: false, dirty: true,
+            inside: false, still: None, opened: false, used: false, close_at: None, release_at: None, last: now, animating: false, dirty: true,
             debug, snap: 0, want_snap: false, stats: Vec::new(),
         };
         app.load_features();
@@ -1276,12 +1333,14 @@ fn run(debug: Option<PathBuf>, dir: PathBuf) -> Result<()> {
             let mut m = MSG::default();
             while PeekMessageW(&mut m, None, 0, 0, PM_REMOVE).as_bool() {
                 if m.message == WM_QUIT { shelf::stop(touch); return Ok(()); }
+                if reply::takes(&m) { continue; }
                 let _ = TranslateMessage(&m);
                 DispatchMessageW(&m);
             }
             while let Some(e) = EVENTS.with_borrow_mut(|q| q.pop_front()) { app.handle(e)?; }
             while let Some(e) = shelf::next_event() { app.drag_event(e); }
             app.share_poll();
+            app.mail_poll();
             while let Some(e) = settings::next_event() { app.settings_event(e)?; }
             while let Some(e) = dock::next_event() { app.dock_event(e); }
             while let Some(e) = launcher::next_event() {
@@ -1289,6 +1348,7 @@ fn run(debug: Option<PathBuf>, dir: PathBuf) -> Result<()> {
                     d.launcher_event(e);
                 }
             }
+            while let Some(e) = quick::next_event() { let a = app.dock.as_mut().and_then(|d| d.panel_event(e)); app.dock_action(a); }
             app.deadlines();
 
             // Đợi màn hình sẵn sàng nhận khung mới cho từng cửa sổ đang cần vẽ, hoặc có sự kiện.
@@ -1298,15 +1358,18 @@ fn run(debug: Option<PathBuf>, dir: PathBuf) -> Result<()> {
             let find = app.dock.as_ref().and_then(|d| d.launcher.as_ref());
             let fresh = find.is_some_and(|l| l.needs_surface());
             let find = find.and_then(|l| l.waitable());
-            let wait: Vec<HANDLE> = island.into_iter().chain(panel).chain(bar).chain(find).collect();
-            let ms = if fresh { 0 } else if wait.is_empty() { app.idle_wait() } else { 100 };
+            let fast = app.dock.as_ref().and_then(|d| d.panel.as_ref());
+            let fresh_fast = fast.is_some_and(|p| p.needs_surface());
+            let fast = fast.and_then(|p| p.waitable());
+            let wait: Vec<HANDLE> = island.into_iter().chain(panel).chain(bar).chain(find).chain(fast).collect();
+            let ms = if fresh || fresh_fast { 0 } else if wait.is_empty() { app.idle_wait() } else { 100 };
             let got = MsgWaitForMultipleObjectsEx(if wait.is_empty() { None } else { Some(&wait) }, ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
             // Lệnh chờ chỉ báo một cửa sổ mỗi lần, nên hỏi riêng cửa sổ còn lại. Hết giờ mà
             // chưa thấy tín hiệu thì cứ vẽ, để không bao giờ bị kẹt.
             let ready = |h: Option<HANDLE>| h.is_some_and(|h| {
                 got == WAIT_TIMEOUT || wait.get(got.0 as usize) == Some(&h) || WaitForSingleObject(h, 0) == WAIT_OBJECT_0
             });
-            let (draw_island, draw_panel, draw_bar, draw_find) = (ready(island), ready(panel), ready(bar), fresh || ready(find));
+            let (draw_island, draw_panel, draw_bar, draw_find, draw_fast) = (ready(island), ready(panel), ready(bar), fresh || ready(find), fresh_fast || ready(fast));
             if draw_island { app.frame()?; } else if island.is_none() { app.poll_capture(); }
             if draw_panel {
                 if let Some(w) = &mut app.settings {
@@ -1314,10 +1377,13 @@ fn run(debug: Option<PathBuf>, dir: PathBuf) -> Result<()> {
                 }
             }
             let tint = app.tint();
+            // Bảng nhanh chỉ dùng kính lỏng khi đảo không đang giữ việc chụp nền.
+            let liquid = app.wants_liquid() && app.cap.is_none();
             if let Some(d) = &mut app.dock {
                 let bar = if draw_bar { d.frame(&app.gpu, tint, app.motion) } else { Ok(()) };
                 let find = if draw_find { d.launcher_frame(&app.gpu, tint, app.motion) } else { Ok(()) };
-                if let Err(e) = bar.and(find) {
+                let fast = if draw_fast { d.panel_frame(&app.gpu, tint, app.motion, liquid) } else { if let Some(p) = &mut d.panel { p.poll(&app.gpu); } Ok(()) };
+                if let Err(e) = bar.and(find).and(fast) {
                     log::line(&format!("Không vẽ được thanh ứng dụng: {e}"));
                     app.rebuild(true)?;
                 }

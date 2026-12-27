@@ -301,7 +301,26 @@ impl Gpu {
         done
     }
 
-    /// Đưa một ảnh BGRA đã nhân alpha lên GPU.
+    /// Vẽ một bản SVG thành ảnh vuông. Chỉ gọi ngoài lúc đang vẽ khung.
+    pub fn svg(&self, text: &str, px: u32) -> Option<Bitmap> {
+        unsafe {
+            let g: ID2D1DeviceContext5 = self.d2d.cast().ok()?;
+            let from = windows::Win32::UI::Shell::SHCreateMemStream(Some(text.as_bytes()))?;
+            let size = px as f32;
+            let doc = g.CreateSvgDocument(&from, D2D_SIZE_F { width: size, height: size }).ok()?;
+            let b = g.CreateBitmap(D2D_SIZE_U { width: px, height: px }, None, 0,
+                &D2D1_BITMAP_PROPERTIES1 { pixelFormat: PIXELS, dpiX: 96.0, dpiY: 96.0, bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET, ..Default::default() }).ok()?;
+            g.SetTarget(&b);
+            g.BeginDraw();
+            g.Clear(None);
+            g.SetTransform(&place(1.0, 0.0, 0.0));
+            g.DrawSvgDocument(&doc);
+            let done = g.EndDraw(None, None);
+            g.SetTarget(None);
+            done.ok().map(|_| b)
+        }
+    }
+
     /// Bề rộng của một dòng chữ, theo đơn vị 96 DPI.
     pub fn measure(&self, s: &str, f: Font) -> f32 {
         let t: Vec<u16> = s.encode_utf16().collect();
@@ -312,6 +331,7 @@ impl Gpu {
         m.widthIncludingTrailingWhitespace
     }
 
+    /// Đưa một ảnh BGRA đã nhân alpha lên GPU.
     pub fn bitmap(&self, w: u32, h: u32, px: &[u8]) -> Option<Bitmap> {
         unsafe {
             self.d2d.CreateBitmap(D2D_SIZE_U { width: w, height: h }, Some(px.as_ptr().cast()), w * 4,
@@ -416,6 +436,16 @@ impl Painter<'_> {
     /// Direct2D nạp thêm hơn chục MB và không trả lại.
     pub fn bitmap(&self, b: &Bitmap, r: R, a: f32) {
         unsafe { self.gpu.d2d.DrawBitmap(b, Some(&rect(r)), a, D2D1_INTERPOLATION_MODE_LINEAR, None, None); }
+    }
+
+    /// Ảnh cắt theo góc bo `radius`; bằng nửa cạnh là hình tròn.
+    pub fn photo(&self, b: &Bitmap, r: R, radius: f32, a: f32) {
+        unsafe {
+            let Ok(br) = self.gpu.d2d.cast::<ID2D1RenderTarget>().and_then(|t| t.CreateBitmapBrush(b, None, None)) else { return };
+            br.SetTransform(&place(r.w / b.GetSize().width.max(1.0), r.x, r.y));
+            br.SetOpacity(a);
+            self.gpu.d2d.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: rect(r), radiusX: radius, radiusY: radius }, &br);
+        }
     }
 
     /// Vẽ nội dung cỡ `base` phóng cho vừa ô vuông `r`, cả nét chữ cũng phóng theo.

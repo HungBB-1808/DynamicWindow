@@ -36,6 +36,7 @@ pub struct Pin {
     pub id: Id,
 }
 
+#[derive(Clone, PartialEq, Debug)]
 pub struct Icon { pub w: u32, pub h: u32, pub px: Vec<u8> }
 
 pub enum Ask { Pins(PathBuf), Installed, Icon(String, i32),
@@ -295,21 +296,44 @@ unsafe fn eligible(h: HWND) -> bool {
     cloaked == 0
 }
 
+/// Mã AUMID mà cửa sổ tự khai.
+pub fn code(h: HWND) -> Option<String> { unsafe { SHGetPropertyStoreForWindow::<IPropertyStore>(h).ok().and_then(|s| aumid(&s)) } }
+
 unsafe fn identify(h: HWND) -> Id {
-    let aumid = SHGetPropertyStoreForWindow::<IPropertyStore>(h).ok().and_then(|s| aumid(&s));
-    let mut pid = 0;
-    GetWindowThreadProcessId(h, Some(&mut pid));
-    let mut exe = String::new();
-    if let Ok(p) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
-        let (mut b, mut n) = ([0u16; 1024], 1024);
-        if QueryFullProcessImageNameW(p, PROCESS_NAME_WIN32, PWSTR(b.as_mut_ptr()), &mut n).is_ok() {
-            exe = String::from_utf16_lossy(&b[..n as usize]).to_lowercase();
-        }
-        let _ = CloseHandle(p);
-    }
+    let aumid = code(h);
+    let exe = exe(h);
     // Cửa sổ thư mục không tự khai mã, nên gán đúng mã của biểu tượng ghim.
     let aumid = aumid.or_else(|| (exe == explorer()).then(|| EXPLORER.into()));
     Id { aumid, exe }
+}
+
+/// Tiêu đề các cửa sổ đang hiện của những ứng dụng được chọn. Chạy đều đặn nên chỉ hỏi file chạy
+/// một lần cho mỗi cửa sổ.
+pub fn titled(known: &mut HashMap<isize, bool>, want: impl Fn(&str) -> bool) -> Vec<(HWND, String, bool)> {
+    unsafe extern "system" fn each(h: HWND, out: LPARAM) -> BOOL {
+        if IsWindowVisible(h).as_bool() && GetWindowTextLengthW(h) > 0 { (*(out.0 as *mut Vec<HWND>)).push(h); }
+        BOOL(1)
+    }
+    let mut v: Vec<HWND> = Vec::new();
+    unsafe { let _ = EnumWindows(Some(each), LPARAM(&raw mut v as isize)); }
+    known.retain(|k, _| v.iter().any(|h| h.0 as isize == *k));
+    v.into_iter().filter(|h| *known.entry(h.0 as isize).or_insert_with(|| want(&exe(*h)))).map(|h| (h, title(h), unsafe { IsIconic(h).as_bool() })).collect()
+}
+
+/// File chạy của cửa sổ, chữ thường.
+pub fn exe(h: HWND) -> String {
+    let (mut pid, mut exe) = (0, String::new());
+    unsafe {
+        GetWindowThreadProcessId(h, Some(&mut pid));
+        if let Ok(p) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
+            let (mut b, mut n) = ([0u16; 1024], 1024);
+            if QueryFullProcessImageNameW(p, PROCESS_NAME_WIN32, PWSTR(b.as_mut_ptr()), &mut n).is_ok() {
+                exe = String::from_utf16_lossy(&b[..n as usize]).to_lowercase();
+            }
+            let _ = CloseHandle(p);
+        }
+    }
+    exe
 }
 
 pub fn title(h: HWND) -> String {

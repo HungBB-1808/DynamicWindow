@@ -1,0 +1,854 @@
+//! Tin nhắn đến: hiện trên đảo, mở hoặc trả lời. Có ba nơi báo tin, và một tin có thể tới từ hai nơi:
+//! thông báo của Windows, cửa sổ thông báo do ứng dụng tự vẽ (xem `popup`), và trang Messenger đang
+//! hiện trên màn hình, vì lúc đó trang chỉ báo ngay trong trang.
+//! Nội dung chỉ nằm trong bộ nhớ, không ghi ra đĩa và không ghi vào nhật ký.
+use super::*;
+use crate::answer::{self, Way};
+use crate::apps::{self, Ask, Icon};
+use crate::chat::{borrowed, goes_by, tidy, zalo_window, Person, Site, Web, BROWSERS};
+use crate::face;
+use crate::logo;
+use crate::popup::Popups;
+use crate::gpu::Bitmap;
+use crate::reply::{self, Reply};
+use crate::share::{initials, tint, Asked};
+use crate::shelf::Item;
+use crate::ui::{Letter, SEND, WARN};
+use std::collections::{HashMap, HashSet};
+use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
+use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
+use windows::UI::Notifications::Management::{UserNotificationListener, UserNotificationListenerAccessStatus};
+use windows::UI::Notifications::{KnownNotificationBindings, NotificationKinds, UserNotification};
+
+/// Windows không báo cho ứng dụng thường khi có tin mới, nên phải hỏi. Mỗi lần khoảng 1 ms CPU.
+const EVERY: Duration = Duration::from_millis(1000);
+/// Đọc lại trang Messenger đang báo có tin.
+const REREAD: Duration = Duration::from_secs(4);
+/// Hai nơi cùng báo một tin trong khoảng này thì chỉ tính một.
+const TWICE: Duration = Duration::from_secs(20);
+/// Tiêu đề thẻ không có nội dung tin, nên đợi xem nơi khác có báo đầy đủ hơn không.
+const HOLD: Duration = Duration::from_secs(3);
+/// Thẻ khuất lâu thì trình duyệt chỉ cho nó đổi tiêu đề mỗi phút một lần.
+const SLOW: Duration = Duration::from_secs(150);
+/// Chưa từng nhận được thông báo đầy đủ thì không cần đợi lâu như vậy.
+const HOLD_SHORT: Duration = Duration::from_millis(1200);
+/// Thẻ báo tin hiện bao lâu nếu không rê chuột tới, tính cả lúc bung ra.
+const BANNER_FOR: Duration = Duration::from_millis(3000);
+/// Tin tới lúc đảo đang bận thì còn đáng hiện bù trong bao lâu.
+const FRESH_FOR: Duration = Duration::from_secs(60);
+/// Coi như đã ngơi tay sau chừng này, và chờ việc đó lâu nhất bao lâu.
+const HANDS_OFF: Duration = Duration::from_millis(700);
+const HANDS_BUSY: Duration = Duration::from_secs(6);
+/// Mở cửa sổ riêng để đọc tin dày nhất là chừng này, và hỏng mấy lần liền thì thôi.
+const PEEK_EVERY: Duration = Duration::from_secs(4);
+const PEEK_TRIES: u32 = 2;
+/// Số người trong danh sách, và số tin gần nhất giữ lại của mỗi người.
+pub const MAX: usize = 5;
+const KEPT: usize = 5;
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum From { Zalo, Messenger, Other(&'static str) }
+
+impl From {
+    fn name(self) -> &'static str { match self { Self::Zalo => "Zalo", Self::Messenger => "Messenger", Self::Other(n) => n } }
+    fn site(self) -> Option<Site> { match self { Self::Zalo => Some(Site::Zalo), Self::Messenger => Some(Site::Messenger), Self::Other(_) => None } }
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub struct Mail { from: From,
+    /// Mã ứng dụng đã gửi, hoặc địa chỉ của trang web.
+    app: String,
+    /// Nơi lấy logo, xem `logo`.
+    logo: String,
+    who: String, text: String, at: String, face: Option<Icon>,
+    /// Cách gọi lại ứng dụng qua chính thông báo, nếu có.
+    way: Option<Way>,
+    /// Các tin trước đó của cùng người, cũ nhất đứng đầu, và số tin chưa xem.
+    old: Vec<String>, new: usize }
+
+/// Thêm một tin. Cùng một người thì gom vào chung một mục và đưa lên đầu.
+fn join(list: &mut Vec<Mail>, mut m: Mail) {
+    let exact = list.iter().position(|o| o.from == m.from && o.who == m.who);
+    let at = exact.or_else(|| {
+        // Tiêu đề thẻ chỉ ghi tên gọi. Có hai người cùng tên gọi thì không đoán.
+        let near = |o: &Mail| o.from == m.from && (m.text.is_empty() && goes_by(&o.who, &m.who) || o.text.is_empty() && o.old.is_empty() && goes_by(&m.who, &o.who));
+        let mut hits = list.iter().enumerate().filter(|(_, o)| near(o)).map(|h| h.0);
+        hits.next().filter(|_| hits.next().is_none())
+    });
+    if let Some(o) = at.map(|i| list.remove(i)) {
+        if m.text.is_empty() { m.who = o.who; }
+        // Mục chỉ đếm số tin thì số mới thay số cũ.
+        if m.who != m.from.name() {
+            m.old = o.old;
+            if !o.text.is_empty() { m.old.push(o.text); }
+            m.old.drain(..(m.old.len() + 1).saturating_sub(KEPT));
+        }
+        m.new += o.new;
+        m.face = m.face.or(o.face);
+        m.way = m.way.or(o.way);
+    }
+    list.insert(0, m);
+    list.truncate(MAX);
+}
+
+impl Mail {
+    fn can_answer(&self) -> bool { self.from.site().is_some() || self.way.as_ref().is_some_and(|w| w.can_reply()) }
+}
+
+/// Ứng dụng nhắn tin cài trên máy, nhận ra theo mã ứng dụng.
+const APPS: [(&str, &str); 19] = [("telegram", "Telegram"), ("unigram", "Telegram"), ("ayugram", "Telegram"), ("64gram", "Telegram"), ("wechat", "WeChat"), ("weixin", "WeChat"),
+    ("kakaotalk", "KakaoTalk"), ("im.riot", "Element"), ("snapchat", "Snapchat"), ("twitter", "X"), ("discord", "Discord"), ("whatsapp", "WhatsApp"), ("slack", "Slack"), ("teams", "Teams"),
+    ("viber", "Viber"), ("skype", "Skype"), ("signal", "Signal"), ("linecorp", "LINE"), ("instagram", "Instagram")];
+/// Trang nhắn tin trong trình duyệt, nhận ra theo tên miền trình duyệt ghi cùng thông báo.
+const SITES: [(&str, From); 18] = [("x.com", From::Other("X")), ("twitter.com", From::Other("X")), ("app.slack.com", From::Other("Slack")), ("chat.google.com", From::Other("Google Chat")),
+    ("messages.google.com", From::Other("Google Messages")), ("linkedin.com", From::Other("LinkedIn")), ("reddit.com", From::Other("Reddit")), ("tiktok.com", From::Other("TikTok")),
+    ("teams.live.com", From::Other("Teams")), ("teams.cloud.microsoft", From::Other("Teams")),
+    ("messenger.com", From::Messenger), ("facebook.com", From::Messenger), ("chat.zalo.me", From::Other("Zalo Web")),
+    ("web.telegram.org", From::Other("Telegram")), ("web.whatsapp.com", From::Other("WhatsApp")), ("instagram.com", From::Other("Instagram")),
+    ("discord.com", From::Other("Discord")), ("teams.microsoft.com", From::Other("Teams"))];
+/// Trang thử trên máy này, chỉ dùng khi chạy với --debug.
+const TEST: [(&str, From); 4] = [("tele.test", From::Other("Telegram")), ("127.0.0.1:8139", From::Messenger), ("www.facebook.com", From::Messenger), ("zalo.test", From::Zalo)];
+
+fn site(host: &str, test: bool) -> Option<From> {
+    let h = host.to_lowercase();
+    if test { return TEST.iter().find(|t| t.0 == h).map(|t| t.1); }
+    SITES.iter().find(|(d, _)| h == *d || h.strip_suffix(d).is_some_and(|s| s.ends_with('.'))).map(|s| s.1)
+}
+
+/// Nơi gửi, nếu đây là tin nhắn. `host` là tên miền do trình duyệt ghi, nếu là thông báo web.
+fn source(app: &str, host: Option<&str>, test: bool) -> Option<From> {
+    let id = app.to_lowercase();
+    // Bản thử chỉ nhận thông báo do chính kịch bản thử gửi, không đụng tới tin thật.
+    if test { return site(host?, true); }
+    if id == "com.vng.zalo" { return Some(From::Zalo); }
+    // Ứng dụng Messenger trong Microsoft Store.
+    if id.starts_with("facebook.317180") { return Some(From::Messenger); }
+    if let Some(h) = host { return site(h, false); }
+    // Trang được cài như ứng dụng: mã ứng dụng bắt đầu bằng tên miền.
+    if let Some(f) = id.split(['-', '_']).next().and_then(|h| site(h, false)) { return Some(f); }
+    APPS.iter().find(|(k, _)| id.contains(k)).map(|a| From::Other(a.1))
+}
+
+/// Giữ một tên suốt đời chương trình. Số ứng dụng biết gửi tin rất ít nên không lo tốn bộ nhớ.
+fn keep(name: &str) -> &'static str {
+    static ALL: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
+    let mut v = ALL.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(n) = v.iter().find(|n| **n == name) { return n; }
+    let n: &'static str = Box::leak(name.to_string().into_boxed_str());
+    v.push(n);
+    n
+}
+
+/// Trang nhắn tin đang mở ở thẻ khuất, nhận ra theo tiêu đề có số tin chưa đọc: "(2) WhatsApp".
+/// Trang nào cũng tự đặt được tiêu đề, nên phải khớp đúng cách từng trang này ghi.
+fn waiting(title: &str) -> Option<(&'static str, &'static str, u32)> {
+    let t = title.split(" - Memory usage").next().unwrap_or(title);
+    let t = t.strip_suffix(" - Google Chrome").unwrap_or(t).trim();
+    let (n, t) = match t.strip_prefix('(').and_then(|r| r.split_once(')')) {
+        Some((n, r)) => match n.trim_end_matches('+').parse() { Ok(n) => (n, r.trim()), Err(_) => return None },
+        None => (0, t),
+    };
+    let hit = |ok: bool, name, url| ok.then_some((name, url, n));
+    hit(t == "WhatsApp" || t == "WhatsApp Web", "WhatsApp", "https://web.whatsapp.com/")
+        .or_else(|| hit(t == "Discord" || t.starts_with("Discord | "), "Discord", "https://discord.com/channels/@me"))
+        .or_else(|| hit(t == "Instagram" || t.starts_with("Instagram •"), "Instagram", "https://www.instagram.com/direct/inbox/"))
+        .or_else(|| hit(t == "Telegram Web" || t == "Telegram", "Telegram", "https://web.telegram.org/"))
+        .or_else(|| hit(t.ends_with("| Microsoft Teams"), "Teams", "https://teams.microsoft.com/"))
+        .or_else(|| hit(t.starts_with("Messages / X") || t.starts_with("Tin nhắn / X"), "X", "https://x.com/messages"))
+}
+
+/// Facebook báo cả lượt thích, bình luận... bằng cùng một cách; những thứ đó không trả lời được.
+fn sort(from: From, who: &str) -> From {
+    let w = who.to_lowercase();
+    let general = from == From::Messenger && ["facebook", "thông báo", "notification"].iter().any(|k| w.contains(k));
+    if general { From::Other("Facebook") } else { from }
+}
+
+/// Nơi lấy logo của ứng dụng gửi. `exe` là trình duyệt, dùng khi trang không có logo riêng.
+fn badge(from: From, app: &str, web: bool, exe: &str) -> String {
+    match from {
+        From::Zalo => logo::ZALO.into(),
+        From::Messenger => logo::MESSENGER.into(),
+        From::Other("Facebook") => logo::FACEBOOK.into(),
+        From::Other(_) if web => if exe.is_empty() { "shell:AppsFolder\\MSEdge".into() } else { exe.into() },
+        From::Other(_) => format!("shell:AppsFolder\\{app}"),
+    }
+}
+
+/// Khi chỉ biết ai nhắn mà không biết nhắn gì.
+const CALLED: &str = "đã nhắn tin cho bạn";
+fn sentence(s: &str) -> String { let mut c = s.chars(); c.next().map_or(String::new(), |f| f.to_uppercase().chain(c).collect()) }
+
+/// Người gửi và nội dung.
+fn parts(lines: &[String]) -> Option<(String, String)> {
+    let who = tidy(lines.first()?);
+    let text = lines[1..].iter().map(|l| tidy(l)).filter(|l| !l.is_empty()).collect::<Vec<_>>().join(" ");
+    (!who.is_empty()).then_some((who, text))
+}
+
+/// Giờ phút của một mốc thời gian Windows; 0 là bây giờ.
+fn clock(t: u64) -> String {
+    let (mut utc, mut here) = (SYSTEMTIME::default(), SYSTEMTIME::default());
+    unsafe {
+        let ft = if t == 0 { windows::Win32::System::SystemInformation::GetSystemTimeAsFileTime() } else { FILETIME { dwLowDateTime: t as u32, dwHighDateTime: (t >> 32) as u32 } };
+        let ok = FileTimeToSystemTime(&ft, &mut utc).and_then(|_| SystemTimeToTzSpecificLocalTime(None, &utc, &mut here));
+        if ok.is_err() { return String::new(); }
+    }
+    format!("{:02}:{:02}", here.wHour, here.wMinute)
+}
+
+/// Đọc một thông báo của Windows. Err là mã ứng dụng không phải nơi nhắn tin.
+fn open(n: &UserNotification, test: bool) -> std::result::Result<Option<Mail>, String> {
+    let app = n.AppInfo().and_then(|a| a.AppUserModelId()).map(|a| a.to_string()).unwrap_or_default();
+    // Ứng dụng nhận ra ngay thì khỏi phải mở kho thông báo, trừ khi cần ảnh.
+    let deep = n.Id().ok().and_then(origin::of);
+    let host = deep.as_ref().and_then(|o| o.site.clone()).or_else(|| origin::host(&app));
+    let app = if app.is_empty() { deep.as_ref().map(|o| o.app.clone()).unwrap_or_default() } else { app };
+    let acts = deep.as_ref().map(|o| o.acts.clone()).unwrap_or_default();
+    // Ứng dụng lạ mà thông báo có ô trả lời thì chắc chắn là tin nhắn.
+    let from = source(&app, host.as_deref(), test).or_else(|| {
+        if test || acts.reply.is_none() { return None; }
+        let name = host.clone().or_else(|| n.AppInfo().and_then(|a| a.DisplayInfo()).and_then(|d| d.DisplayName()).map(|s| s.to_string()).ok())?;
+        Some(From::Other(keep(tidy(&name).trim())))
+    });
+    let Some(from) = from else { return Err(host.map_or(app.clone(), |h| format!("{h} ({app})"))) };
+    let way = if test { fake_way(&app, acts) } else { answer::way(deep.as_ref().map_or(&app, |o| &o.app), acts) };
+    let all = n.Notification().and_then(|n| n.Visual()).and_then(|v| v.GetBinding(&KnownNotificationBindings::ToastGeneric()?)).and_then(|b| b.GetTextElements());
+    let Ok(all) = all else { return Ok(None) };
+    let lines: Vec<String> = all.into_iter().filter_map(|t| t.Text().ok()).map(|s| s.to_string()).filter(|s| !s.trim().is_empty()).collect();
+    let Some((who, text)) = parts(&lines) else { return Ok(None) };
+    let from = sort(from, &who);
+    let face = deep.and_then(|o| o.image).filter(|p| std::fs::metadata(p).is_ok_and(|m| m.len() < 4 << 20))
+        .and_then(|p| media::decode(&std::fs::read(p).ok()?, face::SIDE).ok()).map(|px| Icon { w: face::SIDE, h: face::SIDE, px });
+    let at = clock(n.CreationTime().map_or(0, |t| t.UniversalTime as u64));
+    let logo = badge(from, &app, host.is_some(), "");
+    Ok(Some(Mail { from, logo, app: host.map_or(app, |h| format!("https://{h}/")), who, text, at, face, way, old: Vec::new(), new: 0 }))
+}
+
+/// Khi chạy thử thì gọi về kịch bản thử thay cho ứng dụng thật.
+fn fake_way(app: &str, acts: answer::Acts) -> Option<Way> {
+    let id = std::env::var("DW_ACTIVATOR").ok()?;
+    (acts != answer::Acts::default()).then(|| Way { app: app.into(), clsid: windows::core::GUID::from_u128(u128::from_str_radix(&id, 16).unwrap_or(0)), acts })
+}
+
+/// Tin mới theo thứ tự cũ tới mới; lần đầu là những thông báo có sẵn từ trước.
+struct Batch { first: bool, mail: Vec<Mail> }
+
+/// Tiêu đề của một trang Facebook hoặc Messenger đang có tin chưa đọc: "(2) Messenger", hoặc
+/// "An đã nhắn tin cho bạn" khi trang nhấp nháy tiêu đề. Trả về người gửi nếu tiêu đề có ghi.
+pub fn calling(title: &str) -> Option<Option<String>> {
+    // Trình duyệt thêm tên mình vào cuối.
+    let t = title.split(" - ").next().unwrap_or("").trim();
+    let count = t.strip_prefix('(').and_then(|r| r.split_once(')')).filter(|(n, _)| !n.is_empty() && n.trim_end_matches('+').chars().all(|c| c.is_ascii_digit()));
+    let t = count.map_or(t, |c| c.1.trim());
+    let l = t.to_lowercase();
+    for k in [" đã nhắn tin cho bạn", " đã gửi tin nhắn cho bạn", " đã gửi cho bạn", " messaged you", " sent you a message", " sent a message"] {
+        if let Some(i) = l.find(k).filter(|i| *i > 0 && t.is_char_boundary(*i)) { return Some(Some(tidy(&t[..i]))); }
+    }
+    // Số trên trang chủ Facebook tính cả các thông báo khác, nên chỉ tin số của trang tin nhắn.
+    (count.is_some() && (l.contains("messenger") || l.contains("dw chat thu"))).then_some(None)
+}
+
+/// Tiêu đề của trang Facebook hoặc Messenger.
+fn ours(title: &str, test: bool) -> bool {
+    let l = title.to_lowercase();
+    if test { l.contains("dw chat thu") || l.contains("dw facebook") } else { l.contains("messenger") || l.contains("facebook") }
+}
+
+/// Các thẻ của một cửa sổ. Trang Facebook ở thẻ khuất chỉ còn cách báo tin bằng tiêu đề, lúc là
+/// "Sơn đã nhắn tin cho bạn", lúc là "(1) Facebook".
+#[derive(Default)]
+struct Tabs { count: usize,
+    /// Thẻ của Facebook và lần cuối thấy tiêu đề của nó. Trang khác có tiêu đề giống vậy thì không tính.
+    ours: HashMap<usize, Instant>,
+    /// Những người đã báo, theo thẻ.
+    told: HashMap<(usize, String), Instant> }
+
+impl Tabs {
+    /// Những người vừa nhắn. `active` là thẻ người dùng đang nhìn.
+    fn feed(&mut self, names: &[String], active: Option<usize>, test: bool, now: Instant) -> Vec<String> {
+        if self.count != names.len() { (self.count, self.ours) = (names.len(), HashMap::new()); }
+        names.iter().enumerate().filter_map(|(i, t)| self.see(i, t, active == Some(i), test, now)).collect()
+    }
+
+    /// Tiêu đề hiện giờ của một thẻ. Trả về người vừa nhắn, nếu có.
+    fn see(&mut self, i: usize, title: &str, watched: bool, test: bool, now: Instant) -> Option<String> {
+        self.told.retain(|_, t| now - *t < SLOW);
+        if let Some(Some(who)) = calling(title) {
+            if self.ours.get(&i).is_none_or(|t| now - *t > SLOW) { return None; }
+            self.ours.insert(i, now);
+            if watched { return None; }
+            let new = !self.told.keys().any(|k| k.1 == who);
+            self.told.insert((i, who.clone()), now);
+            return new.then_some(who);
+        }
+        if ours(title, test) {
+            self.ours.insert(i, now);
+            // Hết số là đã đọc hết; đang nhìn thì cũng coi như đã đọc.
+            if watched || !title.trim_start().starts_with('(') { self.told.retain(|k, _| k.0 != i && k.0 != ALONE); }
+        }
+        None
+    }
+}
+
+/// Cửa sổ thu nhỏ không cho đọc thanh thẻ, chỉ còn tiêu đề của thẻ đang chọn.
+const ALONE: usize = usize::MAX;
+
+/// Thanh thẻ của một cửa sổ trình duyệt, và khi nào cần đọc lại.
+#[derive(Default)]
+struct Strip { bar: Option<windows::Win32::UI::Accessibility::IUIAutomationElement>, tabs: Tabs, due: Option<Instant>, counts: Counts }
+
+/// Số tin chưa đọc của từng trang nhắn tin, theo tiêu đề thẻ.
+#[derive(Default)]
+struct Counts(HashMap<&'static str, (u32, Instant)>);
+
+impl Counts {
+    /// Những trang vừa có thêm tin. Tiêu đề có thể nhấp nháy, nên số giảm phải giữ một lúc mới tính.
+    fn feed(&mut self, names: &[String], active: Option<usize>, now: Instant) -> Vec<(&'static str, &'static str, u32)> {
+        let mut out = Vec::new();
+        for (i, t) in names.iter().enumerate() {
+            let Some((name, url, n)) = waiting(t) else { continue };
+            let Some(old) = self.0.get_mut(name) else { self.0.insert(name, (n, now)); continue };
+            if n > old.0 && active != Some(i) { out.push((name, url, n)); }
+            if n >= old.0 || now - old.1 > Duration::from_secs(10) { *old = (n, now); }
+        }
+        out
+    }
+}
+
+/// Trang Messenger đang hiện mà không phải cửa sổ người dùng đang gõ: khi đó trang không gửi
+/// thông báo nào ra ngoài. Tiêu đề cửa sổ cho biết khi nào cần đọc.
+#[derive(Default)]
+struct Pages { web: Option<Web>, strips: HashMap<isize, Strip>, seen: HashMap<isize, Page>, exes: HashMap<isize, bool> }
+#[derive(Default)]
+struct Page { read_at: Option<Instant>,
+    /// Số lần đọc hụt liên tiếp: trình duyệt cần một lúc mới cho đọc nội dung trang.
+    missed: u32, known: Option<HashSet<(String, String)>>, name: Option<String> }
+
+impl Pages {
+    /// Tin đọc được từ trang, và tên những người chỉ biết qua tiêu đề.
+    fn poll(&mut self, test: bool) -> (Vec<Mail>, Vec<Mail>) {
+        let (mut out, mut names) = (Vec::new(), Vec::new());
+        let bare = |who: String| told_by_page(who, String::new(), None);
+        let front = unsafe { GetForegroundWindow() };
+        let mut alive = HashSet::new();
+        for (h, title, small) in apps::titled(&mut self.exes, |exe| BROWSERS.iter().any(|b| exe.rsplit('\\').next() == Some(b))) {
+            let id = h.0 as isize;
+            alive.insert(id);
+            if borrowed(h) { continue; }
+            if self.web.is_none() { self.web = Web::new(test.then(|| std::env::var("DW_CHAT_HOST").unwrap_or_default())).ok(); }
+            let Some(web) = &self.web else { return (out, names) };
+            let s = self.strips.entry(id).or_default();
+            if small {
+                names.extend(s.tabs.see(ALONE, &title, false, test, Instant::now()).map(bare));
+                s.due = None;
+                continue;
+            }
+            if s.due.is_none_or(|t| Instant::now() >= t) {
+                let all = web.names(h, &mut s.bar);
+                // Tiêu đề cửa sổ là tên của thẻ đang hiện.
+                let shown = |t: &String| !t.is_empty() && title.starts_with(t.split(" - ").next().unwrap_or(t));
+                if let Some(all) = &all {
+                    let looking = all.iter().position(shown).filter(|_| h == front);
+                    names.extend(s.tabs.feed(all, looking, test, Instant::now()).into_iter().map(bare));
+                    let exe = self.exes.get(&id).map(|_| apps::exe(h)).unwrap_or_default();
+                    names.extend(s.counts.feed(all, looking, Instant::now()).into_iter().map(|(name, url, n)| Mail { from: From::Other(name), app: url.into(), logo: exe.clone(),
+                        who: name.into(), text: if n == 1 { "Có 1 tin chưa đọc".into() } else { format!("Có {n} tin chưa đọc") }, at: clock(0), face: None, way: None, old: Vec::new(), new: 0 }));
+                }
+                s.due = Some(Instant::now() + Duration::from_millis(match all { None => 10_000, Some(_) if s.tabs.ours.is_empty() => 3000, _ => 900 }));
+            }
+            let Some(name) = calling(&title) else {
+                // Trang đang yên: mọi dòng chưa đọc từ giờ trở đi đều là tin mới.
+                if test && !title.contains("DW Chat Thu") || !test && !["messenger", "facebook"].iter().any(|k| title.to_lowercase().contains(k)) { continue; }
+                let p = self.seen.entry(id).or_default();
+                p.known.get_or_insert_default().clear();
+                p.name = None;
+                continue;
+            };
+            if test && !title.contains("DW Chat Thu") || h == front { continue; }
+            let p = self.seen.entry(id).or_default();
+            let new_name = name.is_some() && p.name != name;
+            if !new_name && p.read_at.is_some_and(|t| t.elapsed() < if p.missed < 6 { REREAD } else { REREAD * 4 }) { continue; }
+            p.read_at = Some(Instant::now());
+            match web.unread(h) {
+                Some(rows) => {
+                    p.missed = 0;
+                    let first = p.known.is_none();
+                    let known = p.known.get_or_insert_default();
+                    let now: HashSet<_> = rows.iter().map(|r| (r.0.id.clone(), r.1.clone())).collect();
+                    // Danh sách để tin mới nhất ở trên cùng.
+                    for (who, text, face) in rows.into_iter().rev() {
+                        let called = name.as_ref().is_some_and(|n| goes_by(&who.name, n));
+                        if (!first || called) && !known.contains(&(who.id, text.clone())) { out.push(told_by_page(who.name, text, face)); }
+                    }
+                    *known = now;
+                }
+                None => { p.missed += 1; if p.missed < 6 { p.read_at = None; continue; } }
+            }
+            if name.is_some() { p.name = name; }
+        }
+        self.seen.retain(|h, _| alive.contains(h));
+        self.strips.retain(|h, _| alive.contains(h));
+        (out, names)
+    }
+}
+
+fn told_by_page(who: String, text: String, face: Option<Icon>) -> Mail {
+    Mail { from: From::Messenger, app: "https://www.facebook.com/messages/".into(), logo: logo::MESSENGER.into(), who, text, at: clock(0), face, way: None, old: Vec::new(), new: 0 }
+}
+
+/// Bao lâu rồi người dùng không gõ phím hay động chuột.
+fn idle_for() -> Duration {
+    let mut i = LASTINPUTINFO { cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
+    let ok = unsafe { GetLastInputInfo(&mut i).as_bool() };
+    if !ok { return Duration::MAX; }
+    Duration::from_millis(unsafe { windows::Win32::System::SystemInformation::GetTickCount() }.wrapping_sub(i.dwTime) as u64)
+}
+
+/// Chờ tới hạn hoặc tới khi Windows báo có cửa sổ vừa hiện, và chuyển các báo hiệu đó đi.
+fn doze(ms: Duration) {
+    unsafe {
+        MsgWaitForMultipleObjectsEx(None, ms.as_millis() as u32, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+        let mut m = MSG::default();
+        while PeekMessageW(&mut m, None, 0, 0, PM_REMOVE).as_bool() { DispatchMessageW(&m); }
+    }
+}
+
+/// Theo dõi trong một luồng riêng. Huỷ đầu nhận `quit` là luồng dừng.
+fn watch(hwnd: isize, test: bool, tell: Sender<Option<Batch>>, quit: Receiver<()>) {
+    unsafe { let _ = CoInitializeEx(None, COINIT_MULTITHREADED); }
+    let wake = || unsafe { let _ = PostMessageW(Some(HWND(hwnd as _)), WM_CHAT, WPARAM(0), LPARAM(0)); };
+    let access = UserNotificationListener::Current().and_then(|l| Ok((l.RequestAccessAsync()?.join()?, l)));
+    let toasts = match access { Ok((UserNotificationListenerAccessStatus::Allowed, l)) => Some(l), _ => { let _ = tell.send(None); wake(); None } };
+    let (mut popups, mut pages) = (Popups::new(test), Pages::default());
+    let mut seen: Option<HashSet<u32>> = None;
+    // Các tin vừa báo, và những nơi gửi đã ghi vào nhật ký.
+    let mut told: Vec<(Instant, u8, String, String, From)> = Vec::new();
+    let mut held: Vec<(Instant, Mail)> = Vec::new();
+    // Trình duyệt có gửi được thông báo đầy đủ của Messenger không.
+    let mut full = false;
+    let mut logged = HashSet::new();
+    let mut note = |s: String| if logged.len() < 40 && logged.insert(s.clone()) { log::line(&s); };
+    let mut due = Instant::now();
+    while quit.try_recv() == Err(TryRecvError::Empty) {
+        let mut fresh = Vec::new();
+        for n in popups.poll() {
+            let from = match &n.site { None => Some(From::Zalo), Some(s) => site(s, test) };
+            let Some(from) = from else { continue };
+            let from = sort(from, &n.words.who);
+            note(format!("Nhận tin từ {} qua cửa sổ thông báo riêng", from.name()));
+            let app = n.site.map_or("com.vng.zalo".to_string(), |s| format!("https://{s}/"));
+            fresh.push((0, Mail { from, logo: badge(from, &app, true, &n.exe), app, who: n.words.who, text: n.words.text, at: clock(0), face: n.face, way: None, old: Vec::new(), new: 0 }));
+        }
+        let mut first = false;
+        if Instant::now() >= due {
+            due = Instant::now() + EVERY;
+            if let Some(all) = toasts.as_ref().and_then(|l| l.GetNotificationsAsync(NotificationKinds::Toast).and_then(|o| o.join()).ok()) {
+                let mut now = HashSet::new();
+                let mut new = Vec::new();
+                for n in &all {
+                    let Ok(id) = n.Id() else { continue };
+                    now.insert(id);
+                    if seen.as_ref().is_some_and(|s| s.contains(&id)) { continue; }
+                    match open(&n, test) {
+                        Ok(Some(m)) => { note(format!("Nhận tin từ {} qua thông báo của Windows", m.from.name())); new.push((n.CreationTime().map_or(0, |t| t.UniversalTime), m)); }
+                        Ok(None) => note("Có thông báo nhắn tin nhưng không đọc được chữ".into()),
+                        Err(app) => if !test { note(format!("Bỏ qua thông báo từ {app}")); }
+                    }
+                }
+                new.sort_by_key(|f| f.0);
+                first = seen.replace(now).is_none();
+                fresh.extend(new.into_iter().map(|f| (1, f.1)));
+            }
+            let (read, names) = pages.poll(test);
+            for m in read { note("Nhận tin từ trang Messenger đang mở".into()); fresh.push((2, m)); }
+            held.extend(names.into_iter().map(|m| (Instant::now(), m)));
+        }
+        full |= fresh.iter().any(|(way, m)| *way != 2 && m.from == From::Messenger);
+        told.retain(|t| t.0.elapsed() < SLOW);
+        // Chỉ bỏ khi tới từ nơi khác: cùng một nơi báo hai lần là hai tin thật.
+        fresh.retain(|(way, m)| {
+            let again = told.iter().any(|t| t.0.elapsed() < TWICE && t.1 != *way && t.4 == m.from && t.2 == m.who && (t.3.contains(&m.text) || (!t.3.is_empty() && m.text.contains(&t.3))));
+            if !again { told.push((Instant::now(), *way, m.who.clone(), m.text.clone(), m.from)); }
+            !again
+        });
+        held.retain(|(t, m)| {
+            let count = m.who == m.from.name();
+            if told.iter().any(|t| t.1 != 3 && t.4 == m.from && if count { t.0.elapsed() < TWICE } else { goes_by(&t.2, &m.who) }) { return false; }
+            let mut wait = t.elapsed() < if full { HOLD } else { HOLD_SHORT };
+            // Cửa sổ riêng giữ bàn phím trong chốc lát lúc mở, nên chờ người dùng ngơi tay đã.
+            wait |= !count && t.elapsed() < HANDS_BUSY && idle_for() < HANDS_OFF;
+            if !wait { note(format!("Nhận tin từ tiêu đề thẻ {}", m.from.name())); told.push((Instant::now(), 3, m.who.clone(), String::new(), m.from)); fresh.push((3, m.clone())); }
+            wait
+        });
+        if !fresh.is_empty() {
+            if tell.send(Some(Batch { first, mail: fresh.into_iter().map(|f| f.1).collect() })).is_err() { return; }
+            wake();
+        }
+        let rest = due.saturating_duration_since(Instant::now());
+        doze(popups.next().map_or(rest, |n| n.min(rest)).max(Duration::from_millis(10)));
+    }
+}
+
+enum Act { Replied(String, Option<String>), Opened(Option<String>) }
+
+pub struct Inbox {
+    got: Receiver<Option<Batch>>,
+    _quit: Sender<()>,
+    list: Vec<Mail>,
+    /// Có tin chưa được hiện ra, và còn đáng hiện tới lúc nào.
+    until: Option<Instant>,
+    /// Lần đọc tin gần nhất trong cửa sổ riêng, và số lần hỏng liên tiếp.
+    peeked: Option<Instant>,
+    failed: u32,
+    /// Kết quả trả lời qua thông báo: người nhận, và lỗi nếu có.
+    acted: (Sender<Act>, Receiver<Act>),
+    reply: Option<(Reply, Mail)>,
+    /// Chữ đang gõ dở hoặc chưa gửi được, theo người nhận.
+    drafts: HashMap<String, String>,
+    /// Ảnh đại diện đã đưa lên GPU, theo người gửi.
+    faces: HashMap<String, Bitmap>,
+}
+
+impl Inbox {
+    pub fn start(hwnd: HWND, debug: bool) -> Self {
+        let ((tell, got), (stop, quit)) = (channel(), channel());
+        let h = hwnd.0 as isize;
+        std::thread::spawn(move || watch(h, debug, tell, quit));
+        Self { got, _quit: stop, list: Vec::new(), until: None, peeked: None, failed: 0, acted: channel(), reply: None, drafts: HashMap::new(), faces: HashMap::new() }
+    }
+}
+
+impl App {
+    /// Đang gõ trả lời: giữ bảng mở.
+    pub fn replying(&self) -> bool { self.inbox.as_ref().is_some_and(|i| i.reply.is_some()) }
+
+    pub fn load_mail(&mut self) {
+        if self.cfg.mail == self.inbox.is_some() { return; }
+        self.inbox = self.cfg.mail.then(|| Inbox::start(self.touch, self.debug.is_some()));
+        (self.ui.mail, self.ui.unread, self.ui.mail_open) = (Vec::new(), 0, false);
+    }
+
+    pub fn mail_poll(&mut self) {
+        while let Some(e) = reply::next_event() { self.reply_event(e); }
+        while let Some(a) = self.inbox.as_ref().and_then(|i| i.acted.1.try_recv().ok()) {
+            match a {
+                Act::Replied(who, failed) => self.replied(&who, failed),
+                // Ứng dụng không nhận thì mở nó theo cách thường.
+                Act::Opened(app) => if let Some(app) = app { self.open_app(&app); },
+            }
+        }
+        // Đang gõ hoặc sắp bấm thì để yên, để không trả lời nhầm tin của người khác.
+        if self.replying() || (self.opened && self.ui.banner && self.inside) { return; }
+        while let Some(b) = self.inbox.as_ref().and_then(|i| i.got.try_recv().ok()) {
+            let Some(b) = b else { log::line("Windows không cho đọc thông báo nên không hiện được tin nhắn đến"); continue };
+            let mail = if b.first { b.mail } else { self.peek(b.mail) };
+            self.receive(mail, !b.first);
+        }
+    }
+
+    /// Tin chỉ biết tên người gửi thì đi đọc nội dung trước. Trả về những tin hiện được ngay.
+    fn peek(&mut self, mail: Vec<Mail>) -> Vec<Mail> {
+        let Some(i) = &mut self.inbox else { return mail };
+        let may = self.cfg.peek && !self.hidden && idle_for() >= HANDS_OFF / 2 && self.share.free() && i.failed < PEEK_TRIES && i.peeked.is_none_or(|t| t.elapsed() >= PEEK_EVERY);
+        let (bare, rest): (Vec<Mail>, Vec<Mail>) = mail.into_iter().partition(|m| may && m.from == From::Messenger && m.text.is_empty());
+        if !bare.is_empty() {
+            i.peeked = Some(Instant::now());
+            self.ask_chat(Asked::Peek(bare), |c| c.peek());
+        }
+        rest
+    }
+
+    pub fn peeked(&mut self, mut mail: Vec<Mail>, got: std::result::Result<Vec<(String, String, Option<Icon>)>, String>) {
+        let Some(i) = &mut self.inbox else { return };
+        match got {
+            Ok(rows) => {
+                i.failed = 0;
+                for m in &mut mail {
+                    // Trùng tên ngắn thì không đoán là ai.
+                    let mut hits = rows.iter().filter(|r| goes_by(&r.0, &m.who));
+                    if let (Some(r), None) = (hits.next(), hits.next()) { (m.who, m.text, m.face) = r.clone(); }
+                }
+            }
+            Err(why) => { i.failed += 1; log::line(&format!("Chưa đọc được nội dung tin Messenger: {why}")); }
+        }
+        self.receive(mail, true);
+    }
+
+    fn receive(&mut self, mail: Vec<Mail>, new: bool) {
+        let Some(i) = &mut self.inbox else { return };
+        if mail.is_empty() { return; }
+        let seen = !new || (self.opened && self.ui.mail_open);
+        // Danh sách đổi thứ tự thì người đang xổ ra vẫn phải là người đó.
+        let spread = self.ui.spread.filter(|_| !self.ui.banner).and_then(|n| i.list.get(n)).map(|m| (m.from, m.who.clone()));
+        for mut m in mail {
+            if let Some(f) = m.face.as_ref().and_then(|f| self.gpu.bitmap(f.w, f.h, &f.px)) { i.faces.insert(m.who.clone(), f); }
+            m.new = !seen as usize;
+            join(&mut i.list, m);
+        }
+        i.faces.retain(|k, _| i.list.iter().any(|m| m.who == *k));
+        self.ui.spread = spread.and_then(|s| i.list.iter().position(|m| m.from == s.0 && m.who == s.1));
+        self.mail_changed();
+        if seen { return; }
+        self.fresh_mail();
+        self.banner();
+    }
+
+    pub fn mail_changed(&mut self) {
+        let list = self.inbox.as_ref().map_or(Vec::new(), |i| i.list.clone());
+        self.ui.unread = list.iter().map(|m| m.new).sum();
+        self.ui.mail = list.into_iter().map(|m| Letter {
+            photo: self.mail_face(&m), badge: self.logo(&m.logo, logo::SMALL), face: initials(&m.who), tint: tint(&m.who),
+            answer: m.can_answer(), count: m.old.len() + 1,
+            // Có nút xổ ra thì nhường chỗ cho nó: logo đã cho biết là ứng dụng nào.
+            at: m.at.clone(), app: m.from.name(),
+            text: if m.text.is_empty() { sentence(CALLED) } else { m.text.clone() },
+            lines: ui::lay(m.old.iter().map(|s| s.as_str()).chain([if m.text.is_empty() { CALLED } else { m.text.as_str() }]), |s| self.gpu.measure(s, crate::gpu::Font::Body)),
+            who: m.who,
+        }).collect();
+        self.sync();
+        self.dirty = true;
+    }
+
+    /// Ảnh kèm tin; không có thì dùng ảnh của người cùng tên đã thấy trong danh sách gửi.
+    fn mail_face(&self, m: &Mail) -> Option<Bitmap> {
+        self.inbox.as_ref().and_then(|i| i.faces.get(&m.who).cloned()).or_else(|| self.share.photo(m.from.site()?, &m.who))
+    }
+
+    /// Thiết bị đồ hoạ vừa được tạo lại: đưa ảnh lên lần nữa.
+    pub fn redo_faces(&mut self) {
+        let Some(i) = &mut self.inbox else { return };
+        i.faces = i.list.iter().rev().filter_map(|m| { let f = m.face.as_ref()?; Some((m.who.clone(), self.gpu.bitmap(f.w, f.h, &f.px)?)) }).collect();
+        self.mail_changed();
+    }
+
+    fn fresh_mail(&mut self) { if let Some(i) = &mut self.inbox { i.until = Some(Instant::now() + FRESH_FOR); } }
+    /// Tin tới trong lúc đảo ẩn thì giờ mới được thấy, nên tính lại thời gian từ đầu.
+    pub fn keep_mail(&mut self) { if self.inbox.as_ref().is_some_and(|i| i.until.is_some()) { self.fresh_mail(); } }
+
+    /// Bung thẻ báo tin mới nhất rồi tự thu lại. Đảo đang bận hoặc đang ẩn thì thôi; khi rảnh, hàm này
+    /// được gọi lại.
+    pub fn banner(&mut self) {
+        let open = self.opened && self.ui.banner;
+        let busy = (self.opened && !open) || self.hidden || self.pull.is_some() || self.time_up.is_some() || matches!(self.hud, Some((Compact::Note, _)));
+        if busy || self.ui.unread == 0 { return; }
+        let Some(i) = &mut self.inbox else { return };
+        if i.list.is_empty() || i.until.is_none_or(|t| Instant::now() >= t) { return; }
+        i.until = None;
+        if open { self.ui.wide = false; } else { self.set_panel(true, true); }
+        // Con trỏ nằm sẵn ở đó không có nghĩa là người dùng muốn giữ thẻ lại.
+        let mut p = POINT::default();
+        unsafe { let _ = GetCursorPos(&mut p); }
+        self.still = Some((p.x, p.y));
+        self.close_at = Some(Instant::now() + BANNER_FOR);
+        self.sync();
+        self.retarget();
+    }
+
+    /// Đã xem hoặc trả lời người này (None là mọi người): bớt khỏi số tin chưa xem.
+    fn read_from(&mut self, who: Option<&str>) {
+        let Some(i) = &mut self.inbox else { return };
+        for m in i.list.iter_mut().filter(|m| who.is_none_or(|w| m.who == w)) { m.new = 0; }
+        self.ui.unread = i.list.iter().map(|m| m.new).sum();
+    }
+
+    pub fn open_mail(&mut self) {
+        self.set_open(true);
+        self.ui.mail_open = true;
+        self.read_from(None);
+        self.sync();
+        self.retarget();
+    }
+
+    pub fn clear_mail(&mut self) {
+        if let Some(i) = &mut self.inbox { i.list.clear(); }
+        (self.ui.unread, self.ui.mail_open) = (0, false);
+        self.mail_changed();
+    }
+
+    /// Bấm vào một tin: mở đúng cuộc trò chuyện trong ứng dụng đang chạy.
+    pub fn show_mail(&mut self, n: usize) {
+        let Some(m) = self.inbox.as_ref().and_then(|i| i.list.get(n).cloned()) else { return };
+        let to = Person::named(&m.who);
+        self.read_from(Some(&m.who));
+        match m.from {
+            // Ứng dụng tự mở đúng cuộc trò chuyện, như khi bấm vào thông báo của Windows.
+            From::Other(_) if m.way.as_ref().is_some_and(|w| !w.acts.open.is_empty()) => self.call_app(&m, None),
+            From::Zalo => match zalo_window(self.share.fake) {
+                Some(h) => { dock::focus(h); self.ask_chat(Asked::Show(None), |c| c.open(Site::Zalo, &to)); }
+                None => self.launch(&m.app),
+            },
+            From::Messenger => self.ask_chat(Asked::Show(Some("https://www.facebook.com/messages/".into())), |c| c.open(Site::Messenger, &to)),
+            From::Other(_) => self.open_app(&m.app),
+        }
+        self.set_open(false);
+    }
+
+    /// `app` là địa chỉ trang hoặc mã ứng dụng.
+    fn open_app(&mut self, app: &str) {
+        if app.starts_with("https://") { return self.open_path(app.into()); }
+        let mine = |id: &apps::Id| id.aumid.as_deref() == Some(app);
+        match apps::windows(&mut HashMap::new()).into_iter().find(|(_, id)| mine(id)) {
+            Some((h, _)) => dock::focus(h),
+            None => self.launch(app),
+        }
+    }
+
+    /// Trả lời hoặc mở qua chính thông báo. Ứng dụng có thể phải khởi động nên làm ở luồng riêng.
+    fn call_app(&mut self, m: &Mail, text: Option<String>) {
+        let (Some(i), Some(way)) = (&self.inbox, m.way.clone()) else { return };
+        let (tell, to, who, app) = (i.acted.0.clone(), self.touch.0 as isize, m.who.clone(), m.app.clone());
+        std::thread::spawn(move || unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let r = way.go(text.as_deref()).map_err(|e| { log::line(&format!("Ứng dụng không nhận qua thông báo: {e}")); "Ứng dụng không nhận tin trả lời".to_string() });
+            let _ = tell.send(if text.is_some() { Act::Replied(who, r.err()) } else { Act::Opened(r.err().map(|_| app)) });
+            let _ = PostMessageW(Some(HWND(to as _)), WM_CHAT, WPARAM(0), LPARAM(0));
+        });
+    }
+
+    fn launch(&mut self, aumid: &str) { self.open_path(format!("shell:AppsFolder\\{aumid}")); }
+    pub fn open_path(&mut self, p: String) { self.share.shell.ask(Ask::Open(p)); }
+
+    pub fn start_reply(&mut self, n: usize) {
+        self.ui.answering = Some(n);
+        if self.ui.banner { self.ui.wide = true; }
+        let Some(r) = self.ui.mail_field(n) else { self.ui.answering = None; return };
+        let s = self.screen.scale;
+        let left = self.screen.origin.0 as f32 + self.screen.left(OPEN_W * s);
+        let top = self.screen.origin.1 as f32 + self.cfg.gap as f32 * s;
+        let at = RECT { left: (left + r.x * s) as i32, top: (top + r.y * s) as i32, right: (left + (r.x + r.w) * s) as i32, bottom: (top + (r.y + r.h) * s) as i32 };
+        self.retarget();
+        let Some(i) = &mut self.inbox else { return };
+        let Some(m) = i.list.get(n).cloned() else { return };
+        i.reply = None;
+        let draft = i.drafts.get(&m.who).cloned().unwrap_or_default();
+        match Reply::open(at, s, &format!("Trả lời {}", m.who), &draft, self.cap.is_some()) {
+            Ok(b) => i.reply = Some((b, m)),
+            Err(e) => { self.ui.answering = None; log::line(&format!("Không mở được ô trả lời: {e}")); }
+        }
+        self.sync();
+        self.close_at = None;
+    }
+
+    fn reply_event(&mut self, e: reply::Ev) {
+        let Some((b, m)) = self.inbox.as_mut().and_then(|i| i.reply.take()) else { return };
+        let text = b.text();
+        drop(b);
+        self.ui.answering = None;
+        self.sync();
+        if !self.inside { self.close_at = Some(Instant::now() + CLOSE_AFTER); }
+        let Some(i) = &mut self.inbox else { return };
+        i.drafts.remove(&m.who);
+        if text.trim().is_empty() { return; }
+        // Giữ lại chữ cho tới khi biết chắc đã gửi xong.
+        i.drafts.insert(m.who.clone(), text.clone());
+        if e != reply::Ev::Send { return; }
+        self.read_from(Some(&m.who));
+        if let Some(on) = m.from.site() {
+            let to = Person::named(&m.who);
+            let items = [Item { path: PathBuf::new(), text: Some(text.trim().into()) }];
+            self.ask_chat(Asked::Reply(m.who.clone()), |c| c.send(on, &to, &items));
+        } else { self.call_app(&m, Some(text.trim().into())); }
+        self.say(SEND, &format!("Đang gửi tới {}…", m.who), false, 70.0);
+    }
+
+    pub fn replied(&mut self, who: &str, failed: Option<String>) {
+        match failed {
+            None => {
+                if let Some(i) = &mut self.inbox { i.drafts.remove(who); }
+                self.say(ui::DONE, &format!("Đã gửi tới {who}"), false, 2.6);
+            }
+            Some(why) => { log::line(&format!("Chưa trả lời được: {why}")); self.say(WARN, &why, true, 7.0); }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_messages_are_taken() {
+        let go = |id: &str, h: Option<&str>| source(id, h, false);
+        let edge = "Microsoft.MicrosoftEdge.Stable_8wekyb3d8bbwe!CgdEZWZhdWx0EAAY37aw3_j_____AQ https://www.facebook.com/";
+        assert_eq!(go(edge, origin::host(edge).as_deref()), Some(From::Messenger));
+        assert_eq!(go("com.vng.zalo", None), Some(From::Zalo));
+        assert_eq!(go("MSEdge", Some("www.facebook.com")), Some(From::Messenger));
+        assert_eq!(go("www.messenger.com-5C0A_abc!App", None), Some(From::Messenger));
+        assert_eq!(go("org.telegram.desktop", None), Some(From::Other("Telegram")));
+        assert_eq!((go("MSEdge", Some("x.com")), go("Chrome", Some("netflix.com"))), (Some(From::Other("X")), None));
+        for (id, h) in [("Microsoft.WindowsStore_8wekyb3d8bbwe!App", None), ("MSEdge", None), ("MSEdge", Some("evil.com")),
+            ("Chrome", Some("facebook.com.evil.com")), ("Chrome", Some("notfacebook.com")), (edge, Some("evil.com")), ("MSEdge", Some("zalo.test"))] { assert_eq!(go(id, h), None, "{id} {h:?}"); }
+        assert_eq!(parts(&["Mẹ ".into(), "Về\năn cơm".into()]), Some(("Mẹ".into(), "Về ăn cơm".into())));
+        assert_eq!(parts(&[]), None);
+        assert_eq!((sort(From::Messenger, "Thông báo mới"), sort(From::Messenger, "Mẹ")), (From::Other("Facebook"), From::Messenger));
+    }
+
+    #[test]
+    fn one_person_is_one_entry() {
+        let m = |who: &str, text: &str| Mail { new: 1, ..told_by_page(who.into(), text.into(), None) };
+        let mut l = Vec::new();
+        for i in 1..=7 { join(&mut l, m("Nguyễn Sơn", &i.to_string())); }
+        assert_eq!((l.len(), l[0].old.join(" ").as_str(), l[0].text.as_str(), l[0].new), (1, "3 4 5 6", "7", 7));
+        join(&mut l, m("Mẹ", "Ăn cơm"));
+        join(&mut l, m("Sơn", ""));
+        assert_eq!((l.len(), l[0].who.as_str(), l[0].old.len()), (2, "Nguyễn Sơn", 5 - 1));
+        // Hai người cùng tên gọi, và cùng tên nhưng ở ứng dụng khác: để riêng.
+        join(&mut l, m("Trần Sơn", "Chào"));
+        join(&mut l, m("Sơn", ""));
+        join(&mut l, Mail { from: From::Zalo, ..m("Mẹ", "Alo") });
+        assert_eq!(l.iter().map(|m| m.who.as_str()).collect::<Vec<_>>(), ["Mẹ", "Sơn", "Trần Sơn", "Nguyễn Sơn", "Mẹ"]);
+        let n = |t: &str| Mail { from: From::Other("WhatsApp"), ..m("WhatsApp", t) };
+        let mut l = vec![n("Có 1 tin chưa đọc")];
+        join(&mut l, n("Có 2 tin chưa đọc"));
+        assert_eq!((l.len(), l[0].old.len(), l[0].text.as_str()), (1, 0, "Có 2 tin chưa đọc"));
+    }
+
+    #[test]
+    fn hidden_tabs_tell_who_wrote() {
+        let (mut t, start) = (Tabs::default(), Instant::now());
+        let mut go = |s: u64, a: &str, active| t.feed(&["Phim hay - YouTube".into(), a.into()], active, false, start + Duration::from_secs(s));
+        let (sơn, số) = ("Sơn messaged you - Memory usage - 212 MB", "(1) Facebook - Memory usage - 212 MB");
+        assert!(go(0, sơn, Some(0)).is_empty(), "chưa biết là trang nào");
+        assert!(go(2, số, Some(0)).is_empty());
+        assert_eq!(go(4, sơn, Some(0)), ["Sơn"]);
+        for s in 3..60 { assert!(go(s * 2, if s % 2 == 0 { số } else { sơn }, Some(0)).is_empty(), "không báo lại"); }
+        assert_eq!(go(121, "Mai messaged you", None), ["Mai"]);
+        assert!(go(130, "Facebook", None).is_empty());
+        assert_eq!(go(140, sơn, None), ["Sơn"], "đã đọc rồi nhắn tiếp");
+        go(150, số, Some(1));
+        assert!(go(152, sơn, Some(1)).is_empty(), "đang nhìn trang đó");
+        assert_eq!(go(154, sơn, Some(0)), ["Sơn"]);
+        // Thu nhỏ rồi mở lại: cùng một tin thì không báo hai lần.
+        let mut t = Tabs::default();
+        let mut one = |s: u64, a: &str| t.see(ALONE, a, false, false, start + Duration::from_secs(s));
+        assert_eq!((one(0, "Facebook - Microsoft Edge"), one(1, "Sơn messaged you - Microsoft Edge")), (None, Some("Sơn".into())));
+        assert!(t.feed(&[số.into()], None, false, start + Duration::from_secs(3)).is_empty());
+        assert!(t.feed(&[sơn.into()], None, false, start + Duration::from_secs(5)).is_empty());
+    }
+
+    #[test]
+    fn other_chat_pages_are_counted() {
+        let some = |t: &str| waiting(t).map(|w| (w.0, w.2));
+        assert_eq!(some("(2) WhatsApp - Memory usage - 200 MB"), Some(("WhatsApp", 2)));
+        assert_eq!(some("(1) Discord | @An"), Some(("Discord", 1)));
+        assert_eq!(some("Instagram"), Some(("Instagram", 0)));
+        for t in ["(3) Cách dùng WhatsApp - YouTube", "(9) Home / X", "(x) WhatsApp", "Discord là gì", ""] { assert_eq!(some(t), None, "{t}"); }
+        let (mut c, t) = (Counts::default(), Instant::now());
+        let mut go = |s: u64, a: &str, on| c.feed(&[a.into()], on, t + Duration::from_secs(s)).len();
+        assert_eq!(go(0, "(2) WhatsApp", None), 0, "có sẵn từ trước");
+        assert_eq!((go(3, "(3) WhatsApp", None), go(6, "(3) WhatsApp", None)), (1, 0));
+        assert_eq!((go(9, "WhatsApp", None), go(12, "(3) WhatsApp", None)), (0, 0), "nhấp nháy");
+        go(15, "WhatsApp", None);
+        assert_eq!((go(30, "WhatsApp", None), go(33, "(1) WhatsApp", None)), (0, 1), "đọc rồi có tin mới");
+        assert_eq!(go(36, "(2) WhatsApp", Some(0)), 0, "đang nhìn");
+    }
+
+    #[test]
+    fn page_titles_tell_when_there_is_mail() {
+        assert_eq!(calling("(2) Messenger | Facebook - Personal - Microsoft Edge"), Some(None));
+        assert_eq!(calling("Nguyễn Ánh đã nhắn tin cho bạn - Google Chrome"), Some(Some("Nguyễn Ánh".into())));
+        assert_eq!(calling("(1) An messaged you"), Some(Some("An".into())));
+        for t in ["Messenger | Facebook", "(3) Facebook - Personal", "(12) Nhạc hay - YouTube", "(xem) Messenger", "đã nhắn tin cho bạn", ""] { assert_eq!(calling(t), None, "{t}"); }
+    }
+}

@@ -1,5 +1,5 @@
 //! Hàng biểu tượng trượt theo chuột: chọn nơi gửi, chọn người nhận.
-use crate::gpu::{smooth, Font, Painter};
+use crate::gpu::{smooth, Bitmap, Font, Painter};
 use crate::spring::Spring;
 use crate::ui::{OPEN_W, R};
 
@@ -14,7 +14,9 @@ const MID: f32 = 76.0;
 const WHITE: [f32; 3] = [1.0, 1.0, 1.0];
 const AMBER: [f32; 3] = [1.0, 0.72, 0.25];
 
-pub enum Face { Icon(&'static str), Word(String) }
+pub enum Face { Icon(&'static str), Word(String),
+    /// Logo có sẵn hình dáng riêng, và ảnh đại diện hình tròn.
+    Logo(Bitmap), Photo(Bitmap) }
 
 pub struct Cell {
     pub label: String,
@@ -101,10 +103,16 @@ impl Strip {
             if a < 0.01 { continue; }
             let s = c.size.x * (0.6 + 0.4 * born);
             p.zoomed(R { x: x - s / 2.0, y: MID - s / 2.0, w: s, h: s }, TILE, |r| {
-                p.rrect(r, r.h * 0.29, c.tint, a);
+                match &c.face {
+                    Face::Logo(b) => return p.bitmap(b, r, a),
+                    Face::Photo(b) => return p.photo(b, r, r.h / 2.0, a),
+                    Face::Word(_) => p.circle(r.w / 2.0, r.h / 2.0, r.h / 2.0, c.tint, a),
+                    Face::Icon(_) => p.rrect(r, r.h * 0.29, c.tint, a),
+                }
                 match &c.face {
                     Face::Icon(g) => p.text(g, Font::IconBig, r, WHITE, a),
                     Face::Word(w) => p.text(w, Font::Chip, r, WHITE, a),
+                    _ => {}
                 }
             });
             p.text(&c.label, Font::Tiny, R { x: x - PITCH / 2.0 + 2.0, y: 110.0, w: PITCH - 4.0, h: 18.0 }, WHITE, a * if self.over == Some(i) { 1.0 } else { 0.72 });
