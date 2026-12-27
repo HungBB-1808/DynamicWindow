@@ -72,7 +72,7 @@ pub fn lay<'a>(all: impl Iterator<Item = &'a str>, wide: impl Fn(&str) -> f32) -
     let most = if all.len() == 1 { 8 } else { 3 };
     let mut room = SPREAD - (all.len() as f32 - 1.0) * (LINE + APART);
     let mut out: Vec<Vec<String>> = all.iter().rev().map(|t| {
-        let v = wrap(t, (1 + (room / LINE).max(0.0) as usize).min(most), &wide);
+        let v = wrap(t, (1 + (room / LINE).max(0.0) as usize).min(most), LINE_W, &wide);
         room -= (v.len() as f32 - 1.0) * LINE;
         v
     }).collect();
@@ -81,10 +81,10 @@ pub fn lay<'a>(all: impl Iterator<Item = &'a str>, wide: impl Fn(&str) -> f32) -
 }
 
 /// Ngắt dòng theo từ. Dòng cuối giữ hết phần còn lại, lúc vẽ sẽ tự thêm dấu ba chấm.
-fn wrap(text: &str, most: usize, wide: &impl Fn(&str) -> f32) -> Vec<String> {
+pub fn wrap(text: &str, most: usize, width: f32, wide: &impl Fn(&str) -> f32) -> Vec<String> {
     let (mut out, mut rest) = (Vec::new(), text);
-    while out.len() + 1 < most && wide(rest) > LINE_W {
-        let ends = rest.match_indices(' ').map(|m| m.0).take_while(|i| wide(&rest[..*i]) <= LINE_W);
+    while out.len() + 1 < most && wide(rest) > width {
+        let ends = rest.match_indices(' ').map(|m| m.0).take_while(|i| wide(&rest[..*i]) <= width);
         let Some(cut) = ends.last().filter(|i| *i > 0) else { break };
         out.push(rest[..cut].to_string());
         rest = rest[cut..].trim_start();

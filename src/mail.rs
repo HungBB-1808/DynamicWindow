@@ -8,6 +8,7 @@ use crate::apps::{self, Ask, Icon};
 use crate::chat::{borrowed, goes_by, tidy, zalo_window, Person, Site, Web, BROWSERS};
 use crate::face;
 use crate::logo;
+use crate::notes;
 use crate::popup::Popups;
 use crate::gpu::Bitmap;
 use crate::reply::{self, Reply};
@@ -449,6 +450,8 @@ fn watch(hwnd: isize, test: bool, tell: Sender<Option<Batch>>, quit: Receiver<()
                 for n in &all {
                     let Ok(id) = n.Id() else { continue };
                     now.insert(id);
+                    let at = n.CreationTime().map_or(0, |t| t.UniversalTime);
+                    if notes::NEWEST.fetch_max(at, std::sync::atomic::Ordering::Relaxed) < at { wake(); }
                     if seen.as_ref().is_some_and(|s| s.contains(&id)) { continue; }
                     match open(&n, test) {
                         Ok(Some(m)) => { note(format!("Nhận tin từ {} qua thông báo của Windows", m.from.name())); new.push((n.CreationTime().map_or(0, |t| t.UniversalTime), m)); }

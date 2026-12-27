@@ -1,8 +1,9 @@
 //! Thiết bị đồ hoạ, cây hình ảnh và việc vẽ một khung.
-use crate::capture::{Capture, Poll};
+use crate::capture::{Capture, Feed};
 use crate::media::ART;
 use crate::ui::R;
 use std::cell::RefCell;
+use std::rc::Rc;
 use std::sync::Arc;
 use windows::core::{w, Interface, Result, BOOL, PCWSTR};
 use windows::System::DispatcherQueueController;
@@ -41,7 +42,7 @@ pub struct Params {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-pub enum Font { Small, SmallRight, Big, Title, Body, BodyBold, BodyRight, Chip, Icon, IconSmall, IconBig, Mid, IconTiny, Tiny }
+pub enum Font { Small, SmallRight, Big, Title, Body, BodyBold, BodyRight, Chip, Icon, IconSmall, IconBig, Mid, IconTiny, Tiny, Tag }
 
 pub type Bitmap = ID2D1Bitmap1;
 
@@ -62,6 +63,7 @@ pub struct Gpu {
     art: RefCell<Option<(Arc<Vec<u8>>, ID2D1BitmapBrush)>>,
     round: ID2D1StrokeStyle,
     compositor: Compositor,
+    feed: Rc<RefCell<Feed>>,
 }
 
 /// Mặt vẽ gắn với một cửa sổ.
@@ -107,7 +109,7 @@ impl Gpu {
             let (adapter, output) = find_output(mon)?;
             let (mut dev, mut ctx) = (None, None);
             D3D11CreateDevice(&adapter, D3D_DRIVER_TYPE_UNKNOWN, HMODULE::default(),
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_SINGLETHREADED,
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_SINGLETHREADED | D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS,
                 Some(&[D3D_FEATURE_LEVEL_11_0]), D3D11_SDK_VERSION, Some(&mut dev), None, Some(&mut ctx))?;
             let (dev, ctx) = (dev.unwrap(), ctx.unwrap());
             let dxgi: IDXGIDevice = dev.cast()?;
@@ -145,7 +147,7 @@ impl Gpu {
 
             Ok(Self {
                 dev, ctx, output, factory, vs: vs.unwrap(), ps: ps.unwrap(), cbuf: cbuf.unwrap(), sampler: sampler.unwrap(),
-                d2d, brush, fonts, write, art: RefCell::new(None), round, compositor: Compositor::new()?,
+                d2d, brush, fonts, write, art: RefCell::new(None), round, compositor: Compositor::new()?, feed: Rc::default(),
             })
         }
     }
@@ -204,13 +206,15 @@ impl Gpu {
         }
     }
 
+    /// Bắt đầu theo dõi nền phía sau một mặt kính. Cửa sổ của mặt kính phải ẩn khỏi ảnh chụp trước.
     pub fn capture(&self, area: RECT) -> Result<Capture> {
-        Capture::new(&self.dev, &self.output, area)
+        Feed::add(&self.feed, &self.dev, &self.output, area)
     }
 
-    pub fn poll(&self, cap: &mut Capture) -> Poll {
-        cap.poll(&self.ctx)
-    }
+    /// Nền phía sau vừa đổi không.
+    pub fn poll(&self, c: &Capture) -> bool { self.feed.borrow_mut().poll(&self.dev, &self.output, &self.ctx, c) }
+
+    pub fn run(&self, c: &Capture, on: bool) { self.feed.borrow_mut().run(&self.dev, &self.output, c, on); }
 
     /// Trả bộ nhớ tạm cho hệ thống khi đảo nghỉ.
     pub fn trim(&self) {
@@ -258,7 +262,7 @@ impl Gpu {
             x.PSSetShader(&self.ps, None);
             x.PSSetConstantBuffers(0, Some(&[Some(self.cbuf.clone())]));
             x.PSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
-            x.PSSetShaderResources(0, Some(&[bg.map(|c| c.view.clone())]));
+            x.PSSetShaderResources(0, Some(&[bg.map(|c| c.view().clone())]));
             x.Draw(3, 0);
             x.OMSetRenderTargets(None, None);
             x.PSSetShaderResources(0, Some(&[None]));
@@ -410,9 +414,15 @@ impl Painter<'_> {
     }
 
     /// Nội dung rộng `w` nằm giữa viên thuốc, phóng theo tỉ lệ `k`.
+    ///
+    /// Không phóng thì đặt đúng vào lưới pixel: ở vị trí lẻ Direct2D phải tạo lại mọi nét chữ
+    /// trong từng khung hình trượt, và khi GPU bận (đang xem video) driver Intel giữ luôn thêm
+    /// 26 MB cho mỗi lần nạp như vậy.
     pub fn centred(&self, w: f32, k: f32) {
         let k = self.scale * k;
-        unsafe { self.gpu.d2d.SetTransform(&place(k, self.center - w / 2.0 * k, self.top)); }
+        let (x, y) = (self.center - w / 2.0 * k, self.top);
+        let (x, y) = if k == self.scale { (x.round(), y.round()) } else { (x, y) };
+        unsafe { self.gpu.d2d.SetTransform(&place(k, x, y)); }
     }
 
     fn colour(&self, [r, g, b]: [f32; 3], a: f32) -> &ID2D1SolidColorBrush {
@@ -536,7 +546,7 @@ unsafe fn fonts(f: &IDWriteFactory) -> Result<Vec<IDWriteTextFormat>> {
         (words, 13.5, semi, lead), (words, 12.5, reg, trail), (words, 38.0, semi, lead), (words, 20.0, semi, lead),
         (words, 13.0, reg, lead), (words, 14.5, semi, lead), (words, 14.0, semi, trail), (words, 13.0, semi, mid),
         (icons, 15.0, reg, mid), (icons, 14.0, reg, mid), (icons, 21.0, reg, mid),
-        (words, 13.0, reg, mid), (icons, 10.0, reg, mid), (words, 11.5, reg, mid),
+        (words, 13.0, reg, mid), (icons, 10.0, reg, mid), (words, 11.5, reg, mid), (words, 11.5, reg, lead),
     ].into_iter().map(|(name, size, weight, align)| {
         let t = f.CreateTextFormat(name, None, weight, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, w!("vi-VN"))?;
         t.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;

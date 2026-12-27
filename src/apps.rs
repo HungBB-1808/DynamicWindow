@@ -6,7 +6,7 @@ use crate::helper::{get, get_num, get_text, put, From, Helper};
 use std::io::{BufWriter, Read, Write};
 use windows::core::{Interface, Result, BOOL, HSTRING, PWSTR};
 use windows::Win32::Foundation::*;
-use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
+use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::Storage::EnhancedStorage::{PKEY_AppUserModel_ID, PKEY_FileDescription};
 use windows::Win32::System::Com::*;
@@ -270,6 +270,29 @@ fn launch(path: &str) -> bool {
         lpFile: windows::core::PCWSTR(p.as_ptr()), nShow: SW_SHOWNORMAL.0, ..Default::default()
     };
     unsafe { ShellExecuteExW(&mut i).is_ok() }
+}
+
+/// Các cửa sổ của ứng dụng khác đang nằm chồng lên vùng `r`, kèm chỗ của chúng.
+pub fn behind(r: RECT) -> Vec<(isize, RECT)> {
+    unsafe extern "system" fn each(h: HWND, out: LPARAM) -> BOOL {
+        let (r, out) = &mut *(out.0 as *mut (RECT, Vec<(isize, RECT)>));
+        if !IsWindowVisible(h).as_bool() || IsIconic(h).as_bool() { return BOOL(1); }
+        // Lớp phủ trong suốt không nhận chuột thì không tính.
+        if GetWindowLongW(h, GWL_EXSTYLE) as u32 & WS_EX_TRANSPARENT.0 != 0 { return BOOL(1); }
+        let mut b = RECT::default();
+        if DwmGetWindowAttribute(h, DWMWA_EXTENDED_FRAME_BOUNDS, (&raw mut b).cast(), size_of::<RECT>() as u32).is_err() { return BOOL(1); }
+        if b.left >= r.right || b.right <= r.left || b.top >= r.bottom || b.bottom <= r.top { return BOOL(1); }
+        let (mut cloaked, mut pid) = (0u32, 0);
+        let _ = DwmGetWindowAttribute(h, DWMWA_CLOAKED, (&raw mut cloaked).cast(), 4);
+        GetWindowThreadProcessId(h, Some(&mut pid));
+        let mut name = [0u16; 32];
+        let n = GetClassNameW(h, &mut name) as usize;
+        if cloaked == 0 && pid != std::process::id() && !matches!(String::from_utf16_lossy(&name[..n]).as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd") { out.push((h.0 as isize, b)); }
+        BOOL(1)
+    }
+    let mut out = (r, Vec::new());
+    unsafe { let _ = EnumWindows(Some(each), LPARAM(&raw mut out as isize)); }
+    out.1
 }
 
 /// Các cửa sổ mà taskbar sẽ hiện, cửa sổ dùng gần nhất đứng đầu.

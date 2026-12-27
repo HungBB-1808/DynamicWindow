@@ -1,6 +1,7 @@
 //! Ô tìm kiếm và mở ứng dụng. Chỉ tồn tại khi đang mở.
 use crate::apps::{alias, fold, score, Pin};
 use crate::dock::Pic;
+use crate::glass::Glass;
 use crate::gpu::{Font, Gpu, Painter, Params, Surface};
 use crate::spring::Spring;
 use crate::ui::R;
@@ -55,6 +56,7 @@ struct App { pin: Pin, key: String, used: u32 }
 pub struct Launcher {
     hwnd: HWND,
     surface: Option<Surface>,
+    glass: Glass,
     scale: f32,
     query: String,
     apps: Vec<App>,
@@ -68,6 +70,8 @@ pub struct Launcher {
     at: (Spring, Spring),
     /// Bỏ qua vị trí chuột có sẵn lúc vừa mở.
     mouse: Option<(i32, i32)>,
+    /// Lưu khung kế tiếp ra file (chỉ dùng khi thử nghiệm).
+    pub snap: Option<std::path::PathBuf>,
     pub dirty: bool,
     animating: bool,
     last: Instant,
@@ -75,22 +79,24 @@ pub struct Launcher {
 
 impl Launcher {
     /// `x` là trục giữa, `foot` là mép dưới của bảng.
-    pub fn open(x: i32, foot: i32, scale: f32) -> Result<Self> {
+    pub fn open(x: i32, foot: i32, mon: RECT, scale: f32) -> Result<Self> {
         unsafe {
             let inst: HINSTANCE = GetModuleHandleW(None)?.into();
             RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(wndproc), hInstance: inst, hCursor: LoadCursorW(None, IDC_ARROW)?, lpszClassName: w!("DynamicWindowsSearch"), ..Default::default() });
             let (cw, ch) = (((W + 2.0 * EDGE) * scale) as i32, ((H + 2.0 * EDGE) * scale) as i32);
+            let (left, top) = ((x - cw / 2).max(mon.left), (foot - ch + (EDGE * scale) as i32).max(mon.top));
             let hwnd = CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOPMOST | WS_EX_TOOLWINDOW, w!("DynamicWindowsSearch"), w!("Tìm ứng dụng"), WS_POPUP,
-                x - cw / 2, foot - ch + (EDGE * scale) as i32, cw, ch, None, None, Some(inst), None)?;
+                left, top, cw, ch, None, None, Some(inst), None)?;
             let mut open = Spring::at(0.0);
             open.to(1.0, 0.34, 0.80);
             let _ = ShowWindow(hwnd, SW_SHOW);
             let _ = SetForegroundWindow(hwnd);
             let _ = SetFocus(Some(hwnd));
             EVENTS.with_borrow_mut(|q| q.clear());
+            let area = RECT { left: left - mon.left, top: top - mon.top, right: left - mon.left + cw, bottom: top - mon.top + ch };
             Ok(Self {
-                hwnd, surface: None, scale, query: String::new(), apps: Vec::new(), ready: false, shown: Vec::new(), pick: 0, row: 0,
-                scroll: Spring::at(0.0), open, at: (Spring::at(0.0), Spring::at(0.0)), mouse: None, dirty: true, animating: true, last: Instant::now(),
+                hwnd, surface: None, glass: Glass::new(hwnd, area), scale, query: String::new(), apps: Vec::new(), ready: false, shown: Vec::new(), pick: 0, row: 0,
+                scroll: Spring::at(0.0), open, at: (Spring::at(0.0), Spring::at(0.0)), mouse: None, snap: None, dirty: true, animating: true, last: Instant::now(),
             })
         }
     }
@@ -185,11 +191,19 @@ impl Launcher {
 
     pub fn needs_surface(&self) -> bool { self.surface.is_none() }
 
-    pub fn frame(&mut self, gpu: &Gpu, pics: &HashMap<String, Pic>, tint: f32, motion: bool) -> Result<()> {
+    /// Lấy ảnh nền mới nếu có.
+    pub fn poll(&mut self, gpu: &Gpu, liquid: bool) {
+        self.glass.set(gpu, liquid, true);
+        self.dirty |= self.glass.poll(gpu);
+        if self.glass.turning() && !self.animating { (self.animating, self.last) = (true, Instant::now()); }
+    }
+
+    pub fn frame(&mut self, gpu: &Gpu, pics: &HashMap<String, Pic>, tint: f32, motion: bool, liquid: bool) -> Result<()> {
         if self.surface.is_none() {
             let size = (((W + 2.0 * EDGE) * self.scale) as u32, ((H + 2.0 * EDGE) * self.scale) as u32);
             self.surface = Some(gpu.surface(self.hwnd, size, true)?);
         }
+        self.poll(gpu, liquid);
         let now = Instant::now();
         let dt = if self.animating { (now - self.last).as_secs_f32().min(1.0 / 30.0) } else { 0.0 };
         self.last = now;
@@ -197,7 +211,7 @@ impl Launcher {
         self.at.0.to(c.x, 0.18, 0.9);
         self.at.1.to(c.y, 0.18, 0.9);
         self.scroll.to(self.row as f32 * CELL.1, 0.26, 1.0);
-        let mut still = true;
+        let mut still = self.glass.step(dt, motion);
         for (s, eps) in [(&mut self.open, 0.002), (&mut self.scroll, 0.1), (&mut self.at.0, 0.1), (&mut self.at.1, 0.1)] {
             if motion { s.step(dt); } else { s.snap(); }
             if s.settled(eps) { s.snap(); } else { still = false; }
@@ -211,13 +225,14 @@ impl Launcher {
         let p = Params {
             canvas: [k.size.0 as f32, k.size.1 as f32],
             center: [k.size.0 as f32 / 2.0, k.size.1 as f32 - EDGE * s - half[1] + (1.0 - o) * 18.0 * s],
-            half, radius: 28.0 * s, scale: s, frost_tint: tint, open: 0.8, ..Default::default()
+            half, radius: 28.0 * s, scale: s, frost_tint: tint, open: 0.8, liquid: self.glass.amount(), ..Default::default()
         };
-        gpu.draw(k, &p, None, None, |g| self.paint(g, pics, o.clamp(0.0, 1.0)))
+        let snap = self.snap.take();
+        gpu.draw(k, &p, self.glass.back(), snap.as_deref(), |g| self.paint(g, pics, o.clamp(0.0, 1.0)))
     }
 
     fn paint(&self, g: &Painter, pics: &HashMap<String, Pic>, a: f32) {
-        g.centred(W, 0.94 + 0.06 * a);
+        g.centred(W, 1.0);
         let field = R { x: PAD, y: PAD, w: W - 2.0 * PAD, h: 44.0 };
         g.rrect(field, 14.0, WHITE, 0.11 * a);
         g.text("\u{E721}", Font::IconSmall, R { x: field.x + 6.0, w: 32.0, ..field }, WHITE, 0.8 * a);

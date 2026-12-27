@@ -6,11 +6,13 @@
 
 mod answer;
 mod apps;
+mod blue;
 mod capture;
 mod chat;
 mod config;
 mod dock;
 mod face;
+mod glass;
 mod gpu;
 mod helper;
 mod launcher;
@@ -18,6 +20,8 @@ mod log;
 mod logo;
 mod mail;
 mod media;
+mod menu;
+mod notes;
 mod origin;
 mod own;
 mod popup;
@@ -33,8 +37,9 @@ mod taskbar;
 mod timer;
 mod tray;
 mod ui;
+mod wifi;
 
-use capture::{Capture, Poll};
+use capture::Capture;
 use config::{Align, Config, Dock as Bar, Glass, MAX_GAP};
 use dock::{Dock, Spot};
 use gpu::{smooth, Gpu, Params, Surface};
@@ -284,6 +289,8 @@ struct App {
     dock: Option<Dock>,
     taskbar: Option<Taskbar>,
     peek_until: Option<Instant>,
+    /// Menu chuột phải đang mở, và có phải của thanh ứng dụng không.
+    menu: Option<(menu::Menu, bool)>,
     /// Có được phép ẩn taskbar thật không: bản thử nghiệm thì không, trừ khi yêu cầu.
     may_hide: bool,
     /// Mặt vẽ phải bị huỷ trước thiết bị đã tạo ra nó.
@@ -525,8 +532,6 @@ impl App {
         self.ui.hot = None;
         self.drag = None;
         if open {
-            // Mỗi lúc chỉ một nơi chụp được nền cho kính lỏng.
-            if !banner { if let Some(d) = &mut self.dock { d.panel = None; } }
             self.hud = None;
             self.release_at = None;
             self.ensure_capture();
@@ -628,17 +633,7 @@ impl App {
     }
 
     fn poll_capture(&mut self) {
-        let Some(cap) = self.cap.as_mut() else { return };
-        match self.gpu.poll(cap) {
-            Poll::Unchanged => {}
-            Poll::Changed => self.dirty |= self.liquid.x > 0.0,
-            Poll::Lost => {
-                self.cap = None;
-                self.cap_retry = Instant::now() + Duration::from_millis(500);
-                self.show_in_captures();
-                self.wake();
-            }
-        }
+        if self.cap.as_ref().is_some_and(|c| self.gpu.poll(c)) { self.dirty |= self.liquid.x > 0.0; }
     }
 
     fn handle(&mut self, e: Ev) -> Result<()> {
@@ -761,8 +756,8 @@ impl App {
                 self.sync();
             }
             Ev::Foreground => { self.follow_foreground(); self.check_fullscreen(); self.raise(); }
-            Ev::Resized => self.check_fullscreen(),
-            Ev::Menu => self.menu(),
+            Ev::Resized => { self.check_fullscreen(); if let Some(d) = &mut self.dock { d.stirred(); } }
+            Ev::Menu => self.show_menu(vec![(1, "Cài đặt…".into()), (0, String::new()), (9, "Thoát".into())], false),
             Ev::Clock => {
                 self.refresh();
                 if let Some(d) = &self.dock { d.refresh_net(); }
@@ -772,6 +767,7 @@ impl App {
             Ev::Theme => {
                 (self.transparency, self.motion) = preferences();
                 self.glass_changed();
+                if let Some(d) = &mut self.dock { d.repaper(); }
                 if let Some(w) = &mut self.settings { w.set_theme(dark_mode()); }
             }
             Ev::Settings => self.open_settings(),
@@ -804,6 +800,7 @@ impl App {
                 self.want_snap = true;
                 self.dirty = true;
                 if let Some(d) = &mut self.dock { d.snap_to(dir.join("dock.bmp")); }
+                if let Some((m, _)) = &mut self.menu { m.snap = Some(dir.join("menu.bmp")); m.redraw(); }
             },
         }
         Ok(())
@@ -865,7 +862,7 @@ impl App {
         if let Some(g) = gpu {
             if let Some(w) = &mut self.settings { let _ = w.attach(&g); }
             // Biểu tượng và mặt vẽ của thanh thuộc về thiết bị cũ.
-            self.dock = None;
+            (self.dock, self.menu) = (None, None);
             self.gpu = g;
             self.share.forget_pics();
             self.shelf_changed();
@@ -919,6 +916,7 @@ impl App {
                 self.tell_dock();
             },
             Some(dock::Action::Settings) => self.open_settings(),
+            Some(dock::Action::Menu(v)) => self.show_menu(v, true),
             Some(dock::Action::Peek) => {
                 if let Some(t) = &mut self.taskbar { t.peek(); }
                 self.peek_until = Some(Instant::now() + PEEK_FOR);
@@ -930,23 +928,26 @@ impl App {
 
     fn tint(&self) -> f32 { if self.transparency { 0.58 } else { 0.94 } }
 
-    fn menu(&mut self) {
-        unsafe {
-            let Ok(m) = CreatePopupMenu() else { return };
-            let _ = AppendMenuW(m, MF_STRING, 1, w!("Cài đặt…"));
-            let _ = AppendMenuW(m, MF_SEPARATOR, 0, PCWSTR::null());
-            let _ = AppendMenuW(m, MF_STRING, 9, w!("Thoát"));
-            let _ = SetMenuDefaultItem(m, 1, 0);
-            let mut p = POINT::default();
-            let _ = GetCursorPos(&mut p);
-            let _ = SetForegroundWindow(self.touch);
-            let pick = TrackPopupMenu(m, TPM_RETURNCMD | TPM_NONOTIFY, p.x, p.y, None, self.touch, None);
-            let _ = DestroyMenu(m);
-            match pick.0 {
-                1 => self.open_settings(),
-                9 => PostQuitMessage(0),
-                _ => {}
-            }
+    fn show_menu(&mut self, items: Vec<menu::Item>, bar: bool) {
+        self.close_menu(None);
+        let mut p = POINT::default();
+        let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        // Biểu tượng khay có thể nằm ở màn hình khác; ở đó không chụp được nền nên dùng kính mờ.
+        let mon = unsafe { let _ = GetCursorPos(&mut p); let m = MonitorFromPoint(p, MONITOR_DEFAULTTONEAREST); let _ = GetMonitorInfoW(m, &mut mi); m };
+        match menu::Menu::open(&self.gpu, p, mi.rcMonitor, self.screen.scale, items, mon == self.screen.mon) {
+            Ok(m) => self.menu = Some((m, bar)),
+            Err(e) => { log::line(&format!("Không mở được menu: {e}")); self.menu_done(bar, None); }
+        }
+    }
+
+    fn close_menu(&mut self, pick: Option<usize>) { if let Some((_, bar)) = self.menu.take() { self.menu_done(bar, pick); } }
+
+    fn menu_done(&mut self, bar: bool, pick: Option<usize>) {
+        if bar { let a = self.dock.as_mut().and_then(|d| d.chosen(pick)); return self.dock_action(a); }
+        match pick {
+            Some(1) => self.open_settings(),
+            Some(9) => unsafe { PostQuitMessage(0) },
+            _ => {}
         }
     }
 
@@ -1048,7 +1049,8 @@ impl App {
     /// Chờ bao lâu trước lần kiểm tra kế tiếp khi không có chuyển động.
     fn idle_wait(&self) -> u32 {
         let mut ms = INFINITE;
-        if self.cap.is_some() && self.opened || self.dock.as_ref().is_some_and(|d| d.panel.as_ref().is_some_and(|p| p.watching())) { ms = 16; }
+        if self.cap.is_some() && self.opened || self.menu.is_some() { ms = 16; }
+        if let Some(p) = self.dock.as_ref().and_then(|d| d.pace()) { ms = ms.min(p); }
         let end = match self.ui.timer { Timer::Running { end, .. } => Some(end), _ => None };
         for t in [self.close_at, self.release_at, self.hud.map(|h| h.1), self.time_up, self.tick, self.resume_until, self.peek_until, self.dock.as_ref().and_then(|d| d.deadline()), self.bright_late.map(|b| b.1), end].into_iter().flatten() {
             ms = ms.min(t.saturating_duration_since(Instant::now()).as_millis() as u32 + 1);
@@ -1064,7 +1066,7 @@ impl App {
         if self.animating {
             let dt = real.min(1.0 / 30.0);
             // Chỉ chuyển sang kính lỏng khi đã có ảnh nền không chứa chính đảo.
-            let ready = self.opened && self.wants_liquid() && self.cap.as_ref().is_some_and(|c| c.frames > 0);
+            let ready = self.opened && self.wants_liquid() && self.cap.as_ref().is_some_and(|c| c.ready());
             self.liquid.to(if ready { 1.0 } else { 0.0 }, if ready { 0.22 } else { 0.30 }, 1.0);
             for s in self.springs() { s.step(dt); }
             let motion = self.motion;
@@ -1312,7 +1314,7 @@ fn run(debug: Option<PathBuf>, dir: PathBuf) -> Result<()> {
         let share = share::Share::new(touch, &dir, debug.is_some());
         let mut app = App {
             share, inbox: None, press_at: (0.0, 0.0),
-            dock: None, taskbar: None, peek_until: None, may_hide: debug.is_none() || std::env::var_os("DW_TASKBAR").is_some(),
+            dock: None, taskbar: None, peek_until: None, menu: None, may_hide: debug.is_none() || std::env::var_os("DW_TASKBAR").is_some(),
             view, touch, screen, surface, gpu, cfg, dir, settings: None, facts: Facts { monitors: Vec::new(), autostart: false }, tray: Tray::new(touch, WM_TRAY),
             cap: None, cap_retry: now, ui, media, audio, on_ac, transparency, motion,
             w: Spring::at(IDLE_H), h: Spring::at(IDLE_H), open: Spring::at(0.0), liquid: Spring::at(0.0),
@@ -1349,7 +1351,14 @@ fn run(debug: Option<PathBuf>, dir: PathBuf) -> Result<()> {
                 }
             }
             while let Some(e) = quick::next_event() { let a = app.dock.as_mut().and_then(|d| d.panel_event(e)); app.dock_action(a); }
+            while let Some(e) = menu::next_event() {
+                match app.menu.as_mut().and_then(|m| m.0.handle(e)) { Some(menu::Act::Pick(n)) => app.close_menu(Some(n)), Some(menu::Act::Close) => app.close_menu(None), None => {} }
+            }
             app.deadlines();
+            // Nền phía sau thanh, các bảng và menu.
+            let liquid = app.wants_liquid();
+            if let Some(d) = &mut app.dock { d.backdrop(&app.gpu, liquid); }
+            if let Some((m, _)) = &mut app.menu { m.poll(&app.gpu, liquid); }
 
             // Đợi màn hình sẵn sàng nhận khung mới cho từng cửa sổ đang cần vẽ, hoặc có sự kiện.
             let island = (app.animating || (app.dirty && !app.hidden)).then_some(app.surface.waitable);
@@ -1361,8 +1370,10 @@ fn run(debug: Option<PathBuf>, dir: PathBuf) -> Result<()> {
             let fast = app.dock.as_ref().and_then(|d| d.panel.as_ref());
             let fresh_fast = fast.is_some_and(|p| p.needs_surface());
             let fast = fast.and_then(|p| p.waitable());
-            let wait: Vec<HANDLE> = island.into_iter().chain(panel).chain(bar).chain(find).chain(fast).collect();
-            let ms = if fresh || fresh_fast { 0 } else if wait.is_empty() { app.idle_wait() } else { 100 };
+            let fresh_menu = app.menu.as_ref().is_some_and(|m| m.0.needs_surface());
+            let list = app.menu.as_ref().and_then(|m| m.0.waitable());
+            let wait: Vec<HANDLE> = island.into_iter().chain(panel).chain(bar).chain(find).chain(fast).chain(list).collect();
+            let ms = if fresh || fresh_fast || fresh_menu { 0 } else if wait.is_empty() { app.idle_wait() } else { 100 };
             let got = MsgWaitForMultipleObjectsEx(if wait.is_empty() { None } else { Some(&wait) }, ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
             // Lệnh chờ chỉ báo một cửa sổ mỗi lần, nên hỏi riêng cửa sổ còn lại. Hết giờ mà
             // chưa thấy tín hiệu thì cứ vẽ, để không bao giờ bị kẹt.
@@ -1377,12 +1388,15 @@ fn run(debug: Option<PathBuf>, dir: PathBuf) -> Result<()> {
                 }
             }
             let tint = app.tint();
-            // Bảng nhanh chỉ dùng kính lỏng khi đảo không đang giữ việc chụp nền.
-            let liquid = app.wants_liquid() && app.cap.is_none();
+            if fresh_menu || ready(list) {
+                if let Some((m, _)) = &mut app.menu {
+                    if m.frame(&app.gpu, tint, app.motion, liquid).is_err() { app.menu = None; app.rebuild(true)?; }
+                }
+            }
             if let Some(d) = &mut app.dock {
                 let bar = if draw_bar { d.frame(&app.gpu, tint, app.motion) } else { Ok(()) };
-                let find = if draw_find { d.launcher_frame(&app.gpu, tint, app.motion) } else { Ok(()) };
-                let fast = if draw_fast { d.panel_frame(&app.gpu, tint, app.motion, liquid) } else { if let Some(p) = &mut d.panel { p.poll(&app.gpu); } Ok(()) };
+                let find = if draw_find { d.launcher_frame(&app.gpu, tint, app.motion, liquid) } else { Ok(()) };
+                let fast = if draw_fast { d.panel_frame(&app.gpu, tint, app.motion, liquid) } else { Ok(()) };
                 if let Err(e) = bar.and(find).and(fast) {
                     log::line(&format!("Không vẽ được thanh ứng dụng: {e}"));
                     app.rebuild(true)?;

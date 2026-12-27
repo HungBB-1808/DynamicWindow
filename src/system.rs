@@ -123,7 +123,7 @@ pub fn fullscreen_on(mon: HMONITOR) -> bool {
         // Màn hình nền, menu Start, tìm kiếm, Alt+Tab.
         !matches!(String::from_utf16_lossy(&name[..n]).as_str(),
             "Progman" | "WorkerW" | "Windows.UI.Core.CoreWindow" | "XamlExplorerHostIslandWindow" | "ForegroundStaging"
-            | "MultitaskingViewFrame" | "Shell_TrayWnd" | "DynamicWindowsIsland" | "DynamicWindowsDock" | "DynamicWindowsSearch" | "DynamicWindowsQuick")
+            | "MultitaskingViewFrame" | "Shell_TrayWnd" | "DynamicWindowsIsland" | "DynamicWindowsDock" | "DynamicWindowsSearch" | "DynamicWindowsQuick" | "DynamicWindowsMenu")
     }
 }
 

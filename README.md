@@ -33,8 +33,11 @@ Bật sẵn, thay cho taskbar của Windows. Trong cài đặt có thể chọn 
 - Lấy sẵn các ứng dụng đã ghim trên taskbar, đúng thứ tự. Kéo để đổi chỗ, bấm chuột phải để ghim, bỏ ghim, chọn cửa sổ.
 - Bấm để mở, chuyển tới hoặc thu nhỏ. Bấm chuột giữa để mở thêm cửa sổ.
 - Kính lúp: tìm ứng dụng, không cần gõ dấu, hiểu chữ cái đầu (`vsc`) và tên tiếng Việt của ứng dụng có sẵn.
-- Nút mạng, Bluetooth, âm lượng ở bên phải mở **bảng điều khiển nhanh**: bật tắt Wi-Fi và Bluetooth, chọn mạng, chỉnh âm lượng và độ sáng, chiếu hình, chụp hình, gọi lại taskbar trong 20 giây để dùng biểu tượng ẩn. Danh sách mạng và thiết bị là bảng của Windows.
-- Nút chuông mở bảng thông báo của Windows.
+- Nút mạng, Bluetooth, âm lượng ở bên phải mở **bảng điều khiển nhanh**: bật tắt Wi-Fi và Bluetooth, chỉnh âm lượng và độ sáng, chiếu hình, chụp hình, gọi lại taskbar trong 20 giây để dùng biểu tượng ẩn. Bấm mũi tên cạnh Wi-Fi hoặc Bluetooth để mở danh sách ngay trong bảng:
+  - **Wi-Fi:** xem mạng quanh đây, nối mạng đã lưu, gõ mật khẩu mạng mới, ngắt. Từ Windows 11 24H2, Windows chỉ cho xem các mạng khi quyền Vị trí đang bật; chưa có quyền thì bảng có nút dẫn tới đúng chỗ. Mạng công ty cần tài khoản thì mở phần cài đặt của Windows.
+  - **Bluetooth:** tìm và ghép thiết bị mới, nối hoặc ngắt tai nghe và loa. Chuột, bàn phím, điện thoại tự nối khi được bật lên, Windows không cho ứng dụng ra lệnh nối.
+- Nút chuông mở **bảng thông báo** riêng: các thông báo đang có, bấm để mở, xoá từng cái hoặc xoá hết, kèm lịch tháng. Chấm đỏ là có thông báo chưa xem.
+- Chiếu hình, chụp hình và Cài đặt vẫn mở phần có sẵn của Windows.
 - Bấm chuột phải vào chỗ trống: tạm hiện taskbar Windows, ví dụ để dùng biểu tượng ở khay hệ thống.
 
 Taskbar được trả lại khi thoát hoặc tắt thanh. Một tiến trình canh gác nhỏ trả lại taskbar nếu chương trình bị tắt ngang.
@@ -71,8 +74,8 @@ Tin mới bung ra thành thẻ khoảng 3 giây rồi thu lại, sau đó còn s
 
 ## Hai loại kính
 
-- **Kính mờ**: Windows làm mờ nền. Dùng khi thu gọn, khi chạy pin, hoặc khi không chụp được màn hình.
-- **Kính lỏng**: chụp phần màn hình phía sau rồi bẻ cong bằng shader. Dùng khi mở rộng. Trong lúc đó đảo không hiện trong ảnh chụp và video quay màn hình.
+- **Kính mờ**: Windows làm mờ nền. Dùng khi đảo thu gọn, khi chạy pin, hoặc khi không chụp được màn hình.
+- **Kính lỏng**: chụp phần màn hình phía sau rồi bẻ cong bằng shader. Dùng cho đảo khi mở rộng, thanh ứng dụng, bảng điều khiển nhanh, bảng thông báo, ô tìm ứng dụng và menu chuột phải. Trong lúc kính đang chuyển động theo nền, phần đó không hiện trong ảnh chụp và video quay màn hình. Thanh ứng dụng chỉ chụp liên tục khi có cửa sổ nằm phía sau hoặc bạn đang dùng tới, còn lại giữ một ảnh nền tĩnh.
 
 Tắt "Transparency effects" hoặc "Animation effects" trong Cài đặt Windows thì đảo làm theo.
 
@@ -100,11 +103,13 @@ Tắt "Transparency effects" hoặc "Animation effects" trong Cài đặt Window
 | `src/logo.rs`, `src/face.rs` | Logo ứng dụng, ảnh đại diện |
 | `src/chat.rs` | Gửi qua Messenger, Zalo đang mở (tiến trình phụ `--chat`) |
 | `src/answer.rs` | Trả lời hoặc mở tin qua chính thông báo của ứng dụng |
-| `src/quick.rs` | Bảng điều khiển nhanh: Wi-Fi, Bluetooth, âm lượng, độ sáng |
+| `src/quick.rs` | Bảng điều khiển nhanh, trang Wi-Fi, Bluetooth, thông báo và lịch |
+| `src/wifi.rs`, `src/blue.rs`, `src/notes.rs` | Mạng Wi-Fi, thiết bị Bluetooth, thông báo của Windows |
+| `src/menu.rs` | Menu chuột phải |
 | `src/own.rs` | Cửa sổ Messenger riêng, vô hình |
 | `src/helper.rs` | Tiến trình phụ dùng chung |
 | `src/taskbar.rs` | Cất và trả taskbar của Windows (tiến trình canh gác `--guard`) |
-| `src/capture.rs` | Chụp nền cho kính lỏng |
+| `src/capture.rs`, `src/glass.rs` | Chụp nền cho kính lỏng, dùng chung cho mọi mặt kính |
 | `src/spring.rs` | Vật lý lò xo |
 | `shaders/glass.hlsl` | Khúc xạ, viền sáng, bóng đổ (biên dịch lúc build) |
 
