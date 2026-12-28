@@ -57,7 +57,7 @@ jobs:
       matrix:
         os: [windows-2022, windows-2025]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 10
+    timeout-minutes: 5
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -66,8 +66,14 @@ jobs:
         shell: pwsh
         run: |
           $env:DW_SETUP = "$env:RUNNER_TEMP\dw"
-          $p = Start-Process .\DynamicWindows-Setup.exe '--install --quiet' -PassThru -Wait
-          if ($p.ExitCode) { throw "Cài lỗi, mã $($p.ExitCode)" }
+          # Không dùng -Wait: nó đợi cả đảo mà bộ cài vừa mở, tức là đợi mãi.
+          function Run($exe, $what) {
+            $p = Start-Process $exe $what -PassThru
+            $null = $p.Handle
+            if (-not $p.WaitForExit(30000)) { throw "$what không xong sau 30 giây" }
+            if ($p.ExitCode) { throw "$what lỗi, mã $($p.ExitCode)" }
+          }
+          Run .\DynamicWindows-Setup.exe '--install --quiet'
           Start-Sleep 15
           $run = Get-Process DynamicWindows -ErrorAction Ignore
           $log = Get-Content "$env:DW_SETUP\settings\log.txt" -Encoding utf8 -ErrorAction Ignore
@@ -77,8 +83,8 @@ jobs:
           $run | Format-Table Id, WorkingSet64, TotalProcessorTime
           $run | Stop-Process -Force
           Start-Sleep 2
-          $p = Start-Process "$env:DW_SETUP\app\DynamicWindows.exe" '--uninstall --quiet' -PassThru -Wait
-          if ($p.ExitCode -or (Test-Path "$env:DW_SETUP\app")) { throw 'Gỡ không sạch' }
+          Run "$env:DW_SETUP\app\DynamicWindows.exe" '--uninstall --quiet'
+          if (Test-Path "$env:DW_SETUP\app") { throw 'Gỡ không sạch' }
 
   release:
     if: github.ref_type == 'tag'
