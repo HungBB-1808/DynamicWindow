@@ -72,7 +72,7 @@ Kéo file, ảnh trên trang web hoặc đoạn chữ vào đảo. Hàng biểu 
 - **Gmail:** mở sẵn thư mới, nội dung đã chép, bạn nhấn Ctrl+V để đính kèm.
 - **Lưu về máy:** ảnh vào thư mục Ảnh, file khác vào Tải xuống. Đổi được từng nơi ở mục **Lưu ảnh vào** và **Lưu file vào** trong cài đặt. Trùng tên thì lưu thành bản mới, không ghi đè. Chưa lưu được cả một thư mục. **Sao chép:** đưa vào clipboard.
 
-Messenger cần Facebook hoặc Messenger đang mở trong Edge, Chrome, Brave, Cốc Cốc, Vivaldi hoặc Opera. Zalo cần bản cài trên máy đang mở (thu nhỏ cũng được, ẩn xuống khay thì không). Khi không có trang tin nhắn nào dùng được mà không đụng tới thẻ bạn đang xem, đảo mở một cửa sổ Messenger riêng bằng chính trình duyệt đó: cửa sổ vô hình, không có trên taskbar, và tự đóng sau khi gửi.
+Messenger chỉ cần một trình duyệt đang mở và đã đăng nhập Facebook: Edge, Chrome, Brave, Cốc Cốc, Vivaldi hoặc Opera. Zalo cần bản cài trên máy đang mở (thu nhỏ cũng được, ẩn xuống khay thì không). Khi không có trang tin nhắn nào dùng được mà không đụng tới thứ bạn đang nhìn, đảo mở một cửa sổ Messenger riêng bằng chính trình duyệt đó: cửa sổ vô hình, không có trên taskbar, và tự đóng sau khi tải lên xong. Loại tệp nào Messenger không nhận (như `.zip`) thì đảo báo lại đúng lời của trang.
 
 Đảo đọc danh sách trò chuyện đang hiện để lấy tên, không lưu lại và không gửi đi đâu. Nó chỉ nhấn gửi khi cửa sổ, người nhận ở đầu khung chat và ô đang gõ đều khớp với người đã chọn. Nếu không chắc, hoặc ô chat đang có tin viết dở, nó dừng lại và giữ nội dung trên khay. Zalo không cho biết mã của từng người, nên các cuộc trò chuyện trùng tên không chọn được. Việc gửi chạy ngầm khoảng 2–3 giây: cửa sổ được làm trong suốt trong lúc đó rồi trả về đúng chỗ cũ, nên bạn không thấy nó mở ra. Trong lúc ấy nó vẫn giữ bàn phím; nếu bạn gõ phím, đảo dừng lại và không gửi. Đảo chỉ đếm là có phím được gõ, không xem là phím gì. Nội dung gửi có đi qua clipboard. Mở khung chat có thể làm người kia thấy "Đã xem".
 
@@ -84,7 +84,7 @@ Tin mới bung ra thành thẻ khoảng 3 giây rồi thu lại, sau đó còn s
   - thông báo của Windows, vốn được bật sẵn;
   - cửa sổ báo tin do Zalo hoặc trình duyệt tự vẽ ở góc màn hình;
   - trang Messenger đang hiện mà bạn đang dùng cửa sổ khác: đảo đọc các dòng chưa đọc trong danh sách trò chuyện;
-  - tiêu đề thẻ của Facebook hoặc Messenger khi thẻ đó đang khuất: chỉ biết ai nhắn, nên đảo đọc thêm nội dung như nói ở dưới.
+  - tiêu đề thẻ của Facebook hoặc Messenger, kể cả khi bạn đang xem trang chủ Facebook: chỉ biết ai nhắn, có khi chỉ biết là có thêm, nên đảo đọc thêm nội dung như nói ở dưới.
 - Không phải cài đặt gì để đọc được tin Messenger: trang chưa được phép gửi thông báo thì đảo tự đọc nội dung và ảnh trong một cửa sổ vô hình của chính trình duyệt đó, không mở cuộc trò chuyện nào, rồi đóng lại. Việc này mất khoảng 3 giây, chờ lúc bạn ngơi tay, và tắt được trong Cài đặt. Nếu bạn cho phép `facebook.com` gửi thông báo trong trình duyệt thì tin tới nhanh hơn, và không sót khi một người nhắn liên tiếp.
 - Ứng dụng khác (Telegram, WhatsApp, Teams, Discord, X, Slack, Viber, LINE...) được nhận qua thông báo của Windows. Ứng dụng lạ cũng được nhận nếu thông báo của nó có ô trả lời. Trả lời ngay trên đảo được khi chính ứng dụng đặt ô trả lời trong thông báo và cho gọi lại; không thì bấm vào để mở ứng dụng.
 - WhatsApp, Discord, Instagram, Teams, Telegram và trang tin nhắn của X mở ở thẻ khuất: đảo báo số tin chưa đọc theo tiêu đề thẻ.
@@ -145,7 +145,7 @@ Tắt "Transparency effects" hoặc "Animation effects" trong Cài đặt Window
 
 Bản thử không đụng tới taskbar thật, trừ khi đặt biến môi trường `DW_TASKBAR`. `DW_TRAY=1` bật khay phần mềm chạy ngầm và `DW_BLOOM=1` bật hiệu ứng mở cửa sổ, `DW_KEYS=1` cho đón Windows + phím cách, `DW_ICON=1` cho báo Windows đọc lại biểu tượng sau khi file chạy đổi. `DW_UPDATE=<cổng>/<đường dẫn>` hỏi bản mới từ một máy chủ giả trên máy này. `DW_SETUP=<thư mục>` cài thử vào thư mục đó.
 
-`.github/workflows/build.yml` build và chạy kiểm thử mỗi lần đẩy mã. Đẩy nhãn `v` cộng với số bản trong `Cargo.toml` (ví dụ `v0.1.0`) thì nó tạo thêm một bản phát hành nháp, chờ bấm Publish.
+`.github/workflows/build.yml` build và chạy kiểm thử mỗi lần đẩy mã. Đẩy nhãn `v` cộng với số bản trong `Cargo.toml` (ví dụ `v0.1.1`) thì nó tạo thêm một bản phát hành nháp, chờ bấm Publish.
 
 `assets/icon.ps1` dựng `icon.ico` từ `logo.png`.
 

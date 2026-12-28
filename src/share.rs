@@ -15,7 +15,7 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 enum Pick { Keep, Open, Save, Messenger, Zalo, Gmail, Copy, Remove }
 
 /// Việc đã nhờ tiến trình gửi tin, theo thứ tự.
-pub enum Asked { Check, People(Site), Send(Vec<Item>, String),
+pub enum Asked { Check, People(Site), Send(Site, Vec<Item>, String),
     /// Trả lời một tin, theo tên người nhận.
     Reply(String),
     /// Đọc nội dung của những tin mới chỉ biết tên người gửi.
@@ -244,7 +244,7 @@ impl App {
         let items = std::mem::take(&mut self.share.held);
         if items.is_empty() { return; }
         self.share.chat.send(on, &to, &items);
-        self.share.asked.push_back(Asked::Send(items, to.name.clone()));
+        self.share.asked.push_back(Asked::Send(on, items, to.name.clone()));
         self.say(SEND, &trf!("Đang gửi tới {}…", "Sending to {}…", to.name), false, 70.0);
     }
 
@@ -420,7 +420,7 @@ impl App {
                 if self.share.choosing.is_some() || !self.opened { return; }
                 let i = self.share.picks.iter().position(|p| *p == Pick::Messenger);
                 if let Some(c) = i.and_then(|i| self.ui.strip.as_mut()?.cell(i)) {
-                    c.why = (!ok).then(|| tr!("Mở Messenger trong trình duyệt trước đã", "Open Messenger in your browser first").into());
+                    c.why = (!ok).then(|| tr!("Mở trình duyệt có đăng nhập Facebook trước đã", "Open the browser where you're signed in to Facebook first").into());
                     self.dirty = true;
                 }
             }
@@ -454,9 +454,9 @@ impl App {
             (Asked::Peek(m), Got::Unread(v)) => self.peeked(m, Ok(v)),
             (Asked::Peek(m), Got::Failed(why)) => self.peeked(m, Err(why)),
             (Asked::Show(Some(url)), Got::Failed(_)) => self.open_path(url),
-            (Asked::Send(_, name), Got::Sent) => self.say(DONE, &trf!("Đã gửi tới {name}", "Sent to {name}"), false, 2.6),
-            (Asked::Send(items, _), Got::Failed(why)) => {
-                log::line(&format!("Chưa gửi được: {why}"));
+            (Asked::Send(_, _, name), Got::Sent) => self.say(DONE, &trf!("Đã gửi tới {name}", "Sent to {name}"), false, 2.6),
+            (Asked::Send(on, items, _), Got::Failed(why)) => {
+                log::line(&format!("Chưa gửi được {} thứ qua {}: {why}", items.len(), on.name()));
                 self.keep(&items);
                 self.say(WARN, &why, true, 7.0);
             }

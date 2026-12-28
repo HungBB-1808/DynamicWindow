@@ -43,6 +43,12 @@ const HANDS_BUSY: Duration = Duration::from_secs(6);
 /// Mở cửa sổ riêng để đọc tin dày nhất là chừng này, và hỏng mấy lần liền thì thôi.
 const PEEK_EVERY: Duration = Duration::from_secs(4);
 const PEEK_TRIES: u32 = 2;
+/// Sau khi hỏng nhiều lần thì bao lâu mới thử lại.
+const PEEK_REST: Duration = Duration::from_secs(300);
+/// Người đã báo mà tin vẫn chưa đọc thì xem lại, vì tiêu đề không cho biết họ có nhắn thêm. Mỗi lần
+/// chờ lâu gấp đôi lần trước, và chỉ vài lần rồi thôi.
+const AGAIN: Duration = Duration::from_secs(20);
+const AGAIN_TIMES: u32 = 4;
 /// Số người trong danh sách, và số tin gần nhất giữ lại của mỗi người.
 pub const MAX: usize = 5;
 const KEPT: usize = 5;
@@ -90,6 +96,30 @@ fn join(list: &mut Vec<Mail>, mut m: Mail) {
     }
     list.insert(0, m);
     list.truncate(MAX);
+}
+
+/// Thay những tin chỉ biết tên, hoặc chưa biết của ai, bằng nội dung đọc được. `list` là những tin đang có.
+fn reveal(mail: Vec<Mail>, rows: Vec<(String, String, Option<Icon>, bool)>, list: &[Mail]) -> Vec<Mail> {
+    let mut out: Vec<Mail> = Vec::new();
+    let have = |who: &str, text: &str| list.iter().any(|o| o.from == From::Messenger && o.who == who && (o.text == text || o.old.iter().any(|t| t == text)));
+    for mut m in mail {
+        if m.who.is_empty() {
+            // Danh sách để tin mới nhất ở trên cùng.
+            for (who, text, face, _) in rows.iter().rev().filter(|r| r.3 && !have(&r.0, &r.1)) {
+                if !out.iter().any(|o| o.who == *who && o.text == *text) { out.push(told_by_page(who.clone(), text.clone(), face.clone())); }
+            }
+            continue;
+        }
+        // Trùng tên ngắn thì không đoán là ai.
+        let mut hits = rows.iter().filter(|r| goes_by(&r.0, &m.who));
+        if let (Some(r), None) = (hits.next(), hits.next()) {
+            // Tin này đã hiện mà chưa ai xem.
+            if list.iter().any(|o| o.from == From::Messenger && o.new > 0 && o.who == r.0 && o.text == r.1) { continue; }
+            (m.who, m.text, m.face) = (r.0.clone(), r.1.clone(), r.2.clone());
+        }
+        out.push(m);
+    }
+    out
 }
 
 impl Mail {
@@ -262,31 +292,48 @@ fn ours(title: &str, test: bool) -> bool {
 struct Tabs { count: usize,
     /// Thẻ của Facebook và lần cuối thấy tiêu đề của nó. Trang khác có tiêu đề giống vậy thì không tính.
     ours: HashMap<usize, Instant>,
+    /// Số ghi trên tiêu đề của từng thẻ Facebook.
+    counts: HashMap<usize, u32>,
     /// Những người đã báo, theo thẻ.
-    told: HashMap<(usize, String), Instant> }
+    told: HashMap<(usize, String), Told> }
+
+#[derive(Clone, Copy)]
+struct Told { seen: Instant, next: Instant, times: u32 }
 
 impl Tabs {
-    /// Những người vừa nhắn. `active` là thẻ người dùng đang nhìn.
-    fn feed(&mut self, names: &[String], active: Option<usize>, test: bool, now: Instant) -> Vec<String> {
-        if self.count != names.len() { (self.count, self.ours) = (names.len(), HashMap::new()); }
-        names.iter().enumerate().filter_map(|(i, t)| self.see(i, t, active == Some(i), test, now)).collect()
+    /// Những người vừa nhắn; tên trống là có dấu hiệu của tin mới nhưng chưa biết từ ai. `active` là
+    /// thẻ đang hiện trong cửa sổ người dùng đang dùng, `reading` cho biết đó có phải trang tin nhắn.
+    fn feed(&mut self, names: &[String], active: Option<usize>, test: bool, now: Instant, reading: &dyn Fn() -> bool) -> Vec<String> {
+        if self.count != names.len() { (self.count, self.ours, self.counts) = (names.len(), HashMap::new(), HashMap::new()); }
+        names.iter().enumerate().filter_map(|(i, t)| self.see(i, t, active == Some(i), test, now, reading)).collect()
     }
 
-    /// Tiêu đề hiện giờ của một thẻ. Trả về người vừa nhắn, nếu có.
-    fn see(&mut self, i: usize, title: &str, watched: bool, test: bool, now: Instant) -> Option<String> {
-        self.told.retain(|_, t| now - *t < SLOW);
+    /// Tiêu đề hiện giờ của một thẻ.
+    fn see(&mut self, i: usize, title: &str, active: bool, test: bool, now: Instant, reading: &dyn Fn() -> bool) -> Option<String> {
+        self.told.retain(|_, t| now - t.seen < SLOW);
         if let Some(Some(who)) = calling(title) {
             if self.ours.get(&i).is_none_or(|t| now - *t > SLOW) { return None; }
             self.ours.insert(i, now);
-            if watched { return None; }
-            let new = !self.told.keys().any(|k| k.1 == who);
-            self.told.insert((i, who.clone()), now);
-            return new.then_some(who);
+            // Đang xem trang chủ hay xem phim trên Facebook thì vẫn chưa thấy tin.
+            if active && reading() { return None; }
+            let old = self.told.iter().filter(|k| k.0.1 == who).map(|k| *k.1).max_by_key(|t| t.seen);
+            let mut t = old.unwrap_or(Told { seen: now, next: now + AGAIN, times: 0 });
+            let again = now >= t.next && t.times < AGAIN_TIMES;
+            if again { t.times += 1; t.next = now + AGAIN * 2u32.pow(t.times); }
+            t.seen = now;
+            self.told.retain(|k, _| k.1 != who || k.0 == i || k.0 == ALONE);
+            for (_, o) in self.told.iter_mut().filter(|k| k.0.1 == who) { *o = t; }
+            self.told.insert((i, who.clone()), t);
+            return if old.is_none() { Some(who) } else { again.then(String::new) };
         }
         if ours(title, test) {
             self.ours.insert(i, now);
-            // Hết số là đã đọc hết; đang nhìn thì cũng coi như đã đọc.
-            if watched || !title.trim_start().starts_with('(') { self.told.retain(|k, _| k.0 != i && k.0 != ALONE); }
+            let n = title.trim_start().strip_prefix('(').and_then(|r| r.split_once(')')).and_then(|n| n.0.trim_end_matches('+').parse().ok()).unwrap_or(0);
+            // Hết số là đã đọc hết; đang mở trang tin nhắn thì cũng coi như đã đọc.
+            if n == 0 || active && self.told.keys().any(|k| k.0 == i || k.0 == ALONE) && reading() { self.told.retain(|k, _| k.0 != i && k.0 != ALONE); }
+            // Trang đang hiện không nhấp nháy tên ai, chỉ tăng số; số này gồm cả thông báo khác.
+            let old = self.counts.insert(i, n);
+            if old.is_some_and(|o| n > o) && !(active && reading()) { return Some(String::new()); }
         }
         None
     }
@@ -341,7 +388,7 @@ impl Pages {
             let Some(web) = &self.web else { return (out, names) };
             let s = self.strips.entry(id).or_default();
             if small {
-                names.extend(s.tabs.see(ALONE, &title, false, test, Instant::now()).map(bare));
+                names.extend(s.tabs.see(ALONE, &title, false, test, Instant::now(), &|| false).map(bare));
                 s.due = None;
                 continue;
             }
@@ -351,7 +398,7 @@ impl Pages {
                 let shown = |t: &String| !t.is_empty() && title.starts_with(t.split(" - ").next().unwrap_or(t));
                 if let Some(all) = &all {
                     let looking = all.iter().position(shown).filter(|_| h == front);
-                    names.extend(s.tabs.feed(all, looking, test, Instant::now()).into_iter().map(bare));
+                    names.extend(s.tabs.feed(all, looking, test, Instant::now(), &|| web.inbox(h)).into_iter().map(bare));
                     let exe = self.exes.get(&id).map(|_| apps::exe(h)).unwrap_or_default();
                     names.extend(s.counts.feed(all, looking, Instant::now()).into_iter().map(|(name, url, n)| Mail { from: From::Other(name), app: url.into(), logo: exe.clone(),
                         who: name.into(), text: if n == 1 { tr!("Có 1 tin chưa đọc", "1 unread message").into() } else { trf!("Có {n} tin chưa đọc", "{n} unread messages") }, at: clock(0), face: None, way: None, old: Vec::new(), new: 0 }));
@@ -378,7 +425,7 @@ impl Pages {
                     let known = p.known.get_or_insert_default();
                     let now: HashSet<_> = rows.iter().map(|r| (r.0.id.clone(), r.1.clone())).collect();
                     // Danh sách để tin mới nhất ở trên cùng.
-                    for (who, text, face) in rows.into_iter().rev() {
+                    for (who, text, face, _) in rows.into_iter().rev() {
                         let called = name.as_ref().is_some_and(|n| goes_by(&who.name, n));
                         if (!first || called) && !known.contains(&(who.id, text.clone())) { out.push(told_by_page(who.name, text, face)); }
                     }
@@ -465,7 +512,11 @@ fn watch(hwnd: isize, test: bool, tell: Sender<Option<Batch>>, quit: Receiver<()
             }
             let (read, names) = pages.poll(test);
             for m in read { note("Nhận tin từ trang Messenger đang mở".into()); fresh.push((2, m)); }
-            held.extend(names.into_iter().map(|m| (Instant::now(), m)));
+            for m in names {
+                // Nhiều dấu hiệu cùng lúc thì chỉ xem lại một lần.
+                if m.who.is_empty() && held.iter().any(|h| h.1.from == m.from) { continue; }
+                held.push((Instant::now(), m));
+            }
         }
         full |= fresh.iter().any(|(way, m)| *way != 2 && m.from == From::Messenger);
         told.retain(|t| t.0.elapsed() < SLOW);
@@ -475,12 +526,17 @@ fn watch(hwnd: isize, test: bool, tell: Sender<Option<Batch>>, quit: Receiver<()
             if !again { told.push((Instant::now(), *way, m.who.clone(), m.text.clone(), m.from)); }
             !again
         });
+        let named = held.iter().any(|h| h.1.from == From::Messenger && !h.1.who.is_empty());
         held.retain(|(t, m)| {
             let count = m.who == m.from.name();
+            // Đã có nơi khác báo tin này rồi.
+            let probe = m.who.is_empty();
+            if probe && (named || told.iter().any(|o| o.4 == m.from && o.0 >= *t)) { return false; }
             if told.iter().any(|t| t.1 != 3 && t.4 == m.from && if count { t.0.elapsed() < TWICE } else { goes_by(&t.2, &m.who) }) { return false; }
-            let mut wait = t.elapsed() < if full { HOLD } else { HOLD_SHORT };
+            let mut wait = t.elapsed() < if full || probe { HOLD } else { HOLD_SHORT };
             // Cửa sổ riêng giữ bàn phím trong chốc lát lúc mở, nên chờ người dùng ngơi tay đã.
             wait |= !count && t.elapsed() < HANDS_BUSY && idle_for() < HANDS_OFF;
+            if !wait && probe { note("Xem lại Messenger vì trang Facebook báo có thêm".into()); fresh.push((3, m.clone())); return false; }
             if !wait { note(format!("Nhận tin từ tiêu đề thẻ {}", m.from.name())); told.push((Instant::now(), 3, m.who.clone(), String::new(), m.from)); fresh.push((3, m.clone())); }
             wait
         });
@@ -553,28 +609,26 @@ impl App {
     /// Tin chỉ biết tên người gửi thì đi đọc nội dung trước. Trả về những tin hiện được ngay.
     fn peek(&mut self, mail: Vec<Mail>) -> Vec<Mail> {
         let Some(i) = &mut self.inbox else { return mail };
-        let may = self.cfg.peek && !self.hidden && idle_for() >= HANDS_OFF / 2 && self.share.free() && i.failed < PEEK_TRIES && i.peeked.is_none_or(|t| t.elapsed() >= PEEK_EVERY);
-        let (bare, rest): (Vec<Mail>, Vec<Mail>) = mail.into_iter().partition(|m| may && m.from == From::Messenger && m.text.is_empty());
+        let may = self.cfg.peek && !self.hidden && idle_for() >= HANDS_OFF / 2 && self.share.free() && i.peeked.is_none_or(|t| t.elapsed() >= if i.failed < PEEK_TRIES { PEEK_EVERY } else { PEEK_REST });
+        let (bare, mut rest): (Vec<Mail>, Vec<Mail>) = mail.into_iter().partition(|m| may && m.from == From::Messenger && m.text.is_empty());
         if !bare.is_empty() {
             i.peeked = Some(Instant::now());
             self.ask_chat(Asked::Peek(bare), |c| c.peek());
         }
+        rest.retain(|m| !m.who.is_empty());
         rest
     }
 
-    pub fn peeked(&mut self, mut mail: Vec<Mail>, got: std::result::Result<Vec<(String, String, Option<Icon>)>, String>) {
+    pub fn peeked(&mut self, mail: Vec<Mail>, got: std::result::Result<Vec<(String, String, Option<Icon>, bool)>, String>) {
         let Some(i) = &mut self.inbox else { return };
-        match got {
-            Ok(rows) => {
-                i.failed = 0;
-                for m in &mut mail {
-                    // Trùng tên ngắn thì không đoán là ai.
-                    let mut hits = rows.iter().filter(|r| goes_by(&r.0, &m.who));
-                    if let (Some(r), None) = (hits.next(), hits.next()) { (m.who, m.text, m.face) = r.clone(); }
-                }
+        let mail = match got {
+            Ok(rows) => { i.failed = 0; reveal(mail, rows, &i.list) }
+            Err(why) => {
+                i.failed += 1;
+                log::line(&format!("Chưa đọc được nội dung tin Messenger: {why}"));
+                mail.into_iter().filter(|m| !m.who.is_empty()).collect()
             }
-            Err(why) => { i.failed += 1; log::line(&format!("Chưa đọc được nội dung tin Messenger: {why}")); }
-        }
+        };
         self.receive(mail, true);
     }
 
@@ -810,12 +864,13 @@ mod tests {
     #[test]
     fn hidden_tabs_tell_who_wrote() {
         let (mut t, start) = (Tabs::default(), Instant::now());
-        let mut go = |s: u64, a: &str, active| t.feed(&["Phim hay - YouTube".into(), a.into()], active, false, start + Duration::from_secs(s));
+        let mut go = |s: u64, a: &str, active| t.feed(&["Phim hay - YouTube".into(), a.into()], active, false, start + Duration::from_secs(s), &|| true);
         let (sơn, số) = ("Sơn messaged you - Memory usage - 212 MB", "(1) Facebook - Memory usage - 212 MB");
         assert!(go(0, sơn, Some(0)).is_empty(), "chưa biết là trang nào");
         assert!(go(2, số, Some(0)).is_empty());
         assert_eq!(go(4, sơn, Some(0)), ["Sơn"]);
-        for s in 3..60 { assert!(go(s * 2, if s % 2 == 0 { số } else { sơn }, Some(0)).is_empty(), "không báo lại"); }
+        let again: Vec<String> = (3..60).flat_map(|s| go(s * 2, if s % 2 == 0 { số } else { sơn }, Some(0))).collect();
+        assert_eq!(again, ["", ""], "không báo lại, chỉ xem lại thưa dần");
         assert_eq!(go(121, "Mai messaged you", None), ["Mai"]);
         assert!(go(130, "Facebook", None).is_empty());
         assert_eq!(go(140, sơn, None), ["Sơn"], "đã đọc rồi nhắn tiếp");
@@ -824,10 +879,30 @@ mod tests {
         assert_eq!(go(154, sơn, Some(0)), ["Sơn"]);
         // Thu nhỏ rồi mở lại: cùng một tin thì không báo hai lần.
         let mut t = Tabs::default();
-        let mut one = |s: u64, a: &str| t.see(ALONE, a, false, false, start + Duration::from_secs(s));
+        let mut one = |s: u64, a: &str| t.see(ALONE, a, false, false, start + Duration::from_secs(s), &|| true);
         assert_eq!((one(0, "Facebook - Microsoft Edge"), one(1, "Sơn messaged you - Microsoft Edge")), (None, Some("Sơn".into())));
-        assert!(t.feed(&[số.into()], None, false, start + Duration::from_secs(3)).is_empty());
-        assert!(t.feed(&[sơn.into()], None, false, start + Duration::from_secs(5)).is_empty());
+        assert!(t.feed(&[số.into()], None, false, start + Duration::from_secs(3), &|| true).is_empty());
+        assert!(t.feed(&[sơn.into()], None, false, start + Duration::from_secs(5), &|| true).is_empty());
+        // Đang xem trang chủ Facebook: có tin thì vẫn phải báo, kể cả khi tiêu đề chỉ tăng số.
+        let mut t = Tabs::default();
+        let mut home = |s: u64, a: &str, reading: bool| t.feed(&[a.into()], Some(0), false, start + Duration::from_secs(s), &move || reading);
+        assert!(home(0, "(2) Facebook", false).is_empty(), "có sẵn từ trước");
+        assert_eq!(home(1, sơn, false), ["Sơn"]);
+        assert_eq!((home(3, "(3) Facebook", false), home(5, "(3) Facebook", false)), (vec![String::new()], vec![]));
+        assert!(home(7, "(4) Messenger | Facebook", true).is_empty());
+    }
+
+    #[test]
+    fn unread_lines_fill_in_what_titles_leave_out() {
+        let (m, r) = (|w: &str, t: &str| told_by_page(w.into(), t.into(), None), |w: &str, t: &str, new| (w.to_string(), t.to_string(), None, new));
+        let go = |mail: Vec<Mail>, rows, list: &[Mail]| reveal(mail, rows, list).into_iter().map(|m| format!("{}:{}", m.who, m.text)).collect::<Vec<_>>();
+        assert_eq!(go(vec![m("Sơn", "")], vec![r("Nguyễn Sơn", "Alo", false)], &[]), ["Nguyễn Sơn:Alo"]);
+        // Chưa biết của ai: chỉ lấy tin vừa tới và chưa có trên đảo.
+        let rows = vec![r("Mẹ", "Về chưa", true), r("Nguyễn Sơn", "Alo", true), r("Lớp", "Tin cũ", false)];
+        assert_eq!(go(vec![m("", "")], rows.clone(), &[m("Nguyễn Sơn", "Alo")]), ["Mẹ:Về chưa"]);
+        assert_eq!(go(vec![m("", ""), m("", "")], rows, &[]), ["Nguyễn Sơn:Alo", "Mẹ:Về chưa"]);
+        assert!(go(vec![m("", "")], vec![], &[]).is_empty());
+        assert!(go(vec![m("Sơn", "")], vec![r("Nguyễn Sơn", "Alo", true)], &[Mail { new: 1, ..m("Nguyễn Sơn", "Alo") }]).is_empty());
     }
 
     #[test]

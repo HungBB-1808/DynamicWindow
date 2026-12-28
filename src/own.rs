@@ -17,6 +17,8 @@ const STYLE: isize = (WS_EX_LAYERED.0 | WS_EX_TOOLWINDOW.0 | WS_EX_TRANSPARENT.0
 
 /// Chờ cửa sổ vẽ xong khung hình đầu rồi mới cho hiện lại.
 const SETTLE: Duration = Duration::from_millis(300);
+/// Chờ cửa sổ mới khai mã của nó lâu nhất chừng này.
+const GIVE_BACK: Duration = Duration::from_millis(900);
 
 #[derive(Default)]
 struct Hunt { exe: String, old: Vec<isize>, got: Vec<isize>, shown: Vec<(isize, Instant)> }
@@ -75,9 +77,9 @@ unsafe fn give_back(h: HWND) {
 pub struct Own(pub HWND);
 
 impl Own {
-    /// Mở `https://site/path` và chờ tới khi trang sẵn sàng. `profile` chỉ dùng khi chạy thử, để
+    /// Mở `https://site/path` và chờ tới khi trang sẵn sàng; `ready` trả về None là thôi không chờ nữa. `profile` chỉ dùng khi chạy thử, để
     /// không bao giờ mở trang giả trong trình duyệt thật.
-    pub fn open(exe: &str, url: &str, profile: Option<&str>, ready: impl Fn(HWND) -> bool) -> Option<Self> {
+    pub fn open(exe: &str, url: &str, profile: Option<&str>, ready: impl Fn(HWND) -> Option<bool>) -> Option<Self> {
         // Trình duyệt ghi địa chỉ của trang vào mã của cửa sổ kiểu ứng dụng.
         let site = url.split("://").nth(1)?.split(['/', ':']).next()?.to_lowercase();
         let mut run = Command::new(exe);
@@ -99,8 +101,9 @@ impl Own {
                     let h = HWND(*id as _);
                     if mine == Some(h) { continue; }
                     if mine.is_none() && apps::code(h).is_some_and(|c| c.to_lowercase().contains(&site)) { mine = Some(h); continue; }
-                    // Cửa sổ người dùng tự mở đúng lúc này: trả lại ngay.
-                    if since.elapsed() > Duration::from_millis(60) { forget(*id); give_back(h); }
+                    // Cửa sổ người dùng tự mở đúng lúc này: trả lại. Máy bận thì mã tới chậm hơn cửa sổ,
+                    // trả vội là cửa sổ riêng hiện ra trước mặt người dùng.
+                    if since.elapsed() > GIVE_BACK { forget(*id); give_back(h); }
                 }
                 let Some(h) = mine else { continue };
                 if !IsWindow(Some(h)).as_bool() { break; }
@@ -112,7 +115,8 @@ impl Own {
                     placed = true;
                 }
                 if asked.elapsed() < Duration::from_millis(150) { continue; }
-                hit = ready(h);
+                let Some(r) = ready(h) else { break };
+                hit = r;
                 asked = Instant::now();
             }
             let _ = UnhookWinEvent(hook);
