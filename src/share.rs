@@ -40,9 +40,11 @@ pub struct Share {
     zalo: Option<HWND>,
     /// Ảnh nhỏ của từng mục, kèm điểm ảnh gốc để vẽ hình bay theo chuột.
     pics: HashMap<PathBuf, Option<(Bitmap, crate::apps::Icon)>>,
-    saved: (Sender<std::io::Result<&'static str>>, Receiver<std::io::Result<&'static str>>),
+    saved: (Sender<std::io::Result<String>>, Receiver<std::io::Result<String>>),
     /// Nơi lưu thay cho thư mục thật khi chạy thử.
     test: Option<PathBuf>,
+    /// Thư mục đang được chọn là của các file, không phải của ảnh.
+    pub files: bool,
     /// Zalo cũng là cửa sổ giả.
     pub fake: bool,
 }
@@ -58,7 +60,7 @@ impl Share {
         let fake = host.is_some();
         Self {
             shelf, fake, chat: Chat::new(touch, WM_CHAT, host), asked: VecDeque::new(), shell: Shell::new(touch, WM_CHAT),
-            held: Vec::new(), picks: Vec::new(), choosing: None, people: HashMap::new(), photos: HashMap::new(), logos: Logos::default(), zalo: None, pics: HashMap::new(), saved: channel(),
+            held: Vec::new(), picks: Vec::new(), choosing: None, people: HashMap::new(), photos: HashMap::new(), logos: Logos::default(), zalo: None, pics: HashMap::new(), saved: channel(), files: false,
             test: debug.then(|| dir.join("saved")),
         }
     }
@@ -119,7 +121,9 @@ impl App {
             Pick::Messenger => logo::MESSENGER.into(),
             Pick::Gmail => logo::GMAIL.into(),
             Pick::Zalo => logo::ZALO.into(),
-            Pick::Save => "shell:Downloads".into(),
+            // Đúng nơi sẽ lưu, để nhìn logo là biết.
+            Pick::Save if self.share.held.iter().all(|i| i.image()) => if self.cfg.save_to.is_empty() { "shell:My Pictures".into() } else { self.cfg.save_to.clone() },
+            Pick::Save => if self.cfg.save_files.is_empty() { "shell:Downloads".into() } else { self.cfg.save_files.clone() },
             // Biểu tượng loại tệp, cho biết ứng dụng nào sẽ mở nó.
             Pick::Open => self.share.held.first().filter(|i| i.text.is_none())?.path.display().to_string(),
             Pick::Keep | Pick::Copy | Pick::Remove => return None,
@@ -261,11 +265,11 @@ impl App {
                 self.set_open(true);
             }
             Pick::Save => {
-                let (tell, to, test) = (self.share.saved.0.clone(), self.touch.0 as isize, self.share.test.clone());
+                let (tell, to, test, own) = (self.share.saved.0.clone(), self.touch.0 as isize, self.share.test.clone(), [&self.cfg.save_to, &self.cfg.save_files].map(PathBuf::from));
                 self.say(DONE, "Đang lưu…", false, 30.0);
                 std::thread::spawn(move || {
                     unsafe { let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED); }
-                    let _ = tell.send(shelf::save_copies(&items, test.as_deref()));
+                    let _ = tell.send(shelf::save_copies(&items, [&own[0], &own[1]], test.as_deref()));
                     unsafe { let _ = PostMessageW(Some(HWND(to as _)), WM_CHAT, WPARAM(0), LPARAM(0)); }
                 });
             }
@@ -389,6 +393,7 @@ impl App {
                     if let Some(p) = self.share.pics.get_mut(&PathBuf::from(path)) { *p = pic; }
                     self.shelf_changed();
                 }
+                Shown::Folder(Some(p)) => { let mut c = self.cfg.clone(); if self.share.files { c.save_files = p; } else { c.save_to = p; } if let Err(e) = self.apply(c) { log::line(&format!("Không đổi được thư mục lưu: {e}")); } }
                 Shown::Opened(false) => self.say(WARN, "Không mở được", true, 3.0),
                 _ => {}
             }

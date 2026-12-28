@@ -136,8 +136,12 @@ fn fresh(dir: &Path, name: &str) -> std::io::Result<(PathBuf, fs::File)> {
     }
 }
 
-/// Chép vào Ảnh (hình) hoặc Tải xuống (thứ khác). Trả về tên nơi đã lưu.
-pub fn save_copies(items: &[Item], test: Option<&Path>) -> std::io::Result<&'static str> {
+/// Chép hình và các file khác vào hai thư mục người dùng chọn; chưa chọn thì là Ảnh và Tải xuống.
+/// Trả về tên nơi đã lưu.
+pub fn save_copies(items: &[Item], own: [&Path; 2], test: Option<&Path>) -> std::io::Result<String> {
+    // Thư mục đã chọn có thể vừa bị xoá, hoặc nằm trên ổ đã rút ra.
+    let own = own.map(|p| Some(p).filter(|p| p.is_dir()));
+    let pick = |i: &Item| own[if i.image() { 0 } else { 1 }];
     let known = |id: &GUID| unsafe {
         let p = SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, None)?;
         let s = p.to_string().map(PathBuf::from).map_err(|_| Error::from(E_FAIL));
@@ -145,7 +149,7 @@ pub fn save_copies(items: &[Item], test: Option<&Path>) -> std::io::Result<&'sta
         s
     };
     for i in items {
-        let to = match test { Some(t) => t.to_path_buf(), None => known(if i.image() { &FOLDERID_Pictures } else { &FOLDERID_Downloads })? };
+        let to = match (pick(i), test) { (Some(o), _) => o.to_path_buf(), (_, Some(t)) => t.to_path_buf(), _ => known(if i.image() { &FOLDERID_Pictures } else { &FOLDERID_Downloads })? };
         if i.path.is_dir() { return Err(std::io::Error::other("thư mục")); }
         let (p, mut out) = fresh(&to, &i.path.file_name().unwrap_or_default().to_string_lossy())?;
         if let Err(e) = fs::File::open(&i.path).and_then(|mut f| std::io::copy(&mut f, &mut out)) {
@@ -154,7 +158,13 @@ pub fn save_copies(items: &[Item], test: Option<&Path>) -> std::io::Result<&'sta
             return Err(e);
         }
     }
-    Ok(if items.iter().all(|i| i.image()) { "Ảnh" } else if items.iter().any(|i| i.image()) { "Ảnh và Tải xuống" } else { "Tải xuống" })
+    let mut places: Vec<String> = Vec::new();
+    for (i, usual) in [(true, "Ảnh"), (false, "Tải xuống")] {
+        if !items.iter().any(|x| x.image() == i) { continue; }
+        let p = own[if i { 0 } else { 1 }].map_or(usual.into(), |p| p.file_name().unwrap_or(p.as_os_str()).to_string_lossy().into_owned());
+        if !places.contains(&p) { places.push(p); }
+    }
+    Ok(places.join(" và "))
 }
 
 fn wide(p: &Path) -> Vec<u16> { use std::os::windows::ffi::OsStrExt; p.as_os_str().encode_wide().chain([0]).collect() }
@@ -464,6 +474,29 @@ mod tests {
         assert_eq!(effect(DROPEFFECT_MOVE, true), DROPEFFECT_NONE);
         assert_eq!(effect(DROPEFFECT(3), true), DROPEFFECT_COPY);
         assert_eq!(effect(DROPEFFECT_COPY, false), DROPEFFECT_NONE);
+    }
+
+    #[test]
+    fn copies_go_where_the_user_chose() {
+        let d = std::env::temp_dir().join(format!("dw-save-{}", std::process::id()));
+        let (own, files, test, none) = (d.join("ảnh của tôi"), d.join("tệp"), d.join("khác"), PathBuf::new());
+        for p in [&own, &files] { fs::create_dir_all(p).unwrap(); }
+        for f in ["a.png", "b.txt", "c.pdf"] { fs::write(d.join(f), f).unwrap(); }
+        let item = |f: &str| Item { path: d.join(f), text: None };
+        assert_eq!(save_copies(&[item("a.png"), item("b.txt")], [&own, &none], Some(&test)).unwrap(), "ảnh của tôi và Tải xuống");
+        assert!(own.join("a.png").exists() && test.join("b.txt").exists() && !own.join("b.txt").exists());
+        assert_eq!(save_copies(&[item("a.png"), item("b.txt"), item("c.pdf")], [&none, &files], Some(&test)).unwrap(), "Ảnh và tệp");
+        assert_eq!(fs::read_to_string(files.join("c.pdf")).unwrap(), "c.pdf");
+        // Lưu lần nữa thì không đè lên file đã có.
+        assert_eq!(save_copies(&[item("c.pdf")], [&none, &files], Some(&test)).unwrap(), "tệp");
+        assert_eq!(fs::read_dir(&files).unwrap().count(), 3);
+        // Chung một nơi thì chỉ nói một lần.
+        assert_eq!(save_copies(&[item("a.png"), item("b.txt")], [&files, &files], Some(&test)).unwrap(), "tệp");
+        // Thư mục đã chọn không còn thì về nơi mặc định, và không tự tạo lại nó.
+        let gone = d.join("mất rồi");
+        assert_eq!(save_copies(&[item("a.png"), item("c.pdf")], [&gone, &gone], Some(&test)).unwrap(), "Ảnh và Tải xuống");
+        assert!(test.join("a.png").exists() && test.join("c.pdf").exists() && !gone.exists());
+        fs::remove_dir_all(d).unwrap();
     }
 
     #[test]

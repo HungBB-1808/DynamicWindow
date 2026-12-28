@@ -6,6 +6,7 @@
 
 mod answer;
 mod apps;
+mod bloom;
 mod blue;
 mod capture;
 mod chat;
@@ -15,6 +16,9 @@ mod face;
 mod glass;
 mod gpu;
 mod helper;
+mod icons;
+mod keys;
+mod lang;
 mod launcher;
 mod log;
 mod logo;
@@ -43,12 +47,14 @@ use capture::Capture;
 use config::{Align, Config, Dock as Bar, Glass, MAX_GAP};
 use dock::{Dock, Spot};
 use gpu::{smooth, Gpu, Params, Surface};
+use icons::Icons;
 use media::{Cmd, Media};
 use spring::Spring;
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::fmt::Write as _;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 use system::Audio;
 use settings::{Action, Facts};
@@ -208,8 +214,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 
 unsafe extern "system" fn on_window_event(_: HWINEVENTHOOK, event: u32, hwnd: HWND, object: i32, _: i32, _: u32, _: u32) {
     if event == EVENT_SYSTEM_FOREGROUND {
+        bloom::seen(hwnd);
         push(Ev::Foreground);
+    } else if event == EVENT_SYSTEM_MINIMIZESTART || event == EVENT_SYSTEM_MINIMIZEEND {
+        dock::turning(hwnd, event == EVENT_SYSTEM_MINIMIZEEND);
     } else if object == OBJID_WINDOW.0 && hwnd == GetForegroundWindow() {
+        bloom::seen(hwnd);
         push(Ev::Resized);
     }
 }
@@ -287,6 +297,8 @@ struct App {
     screen: Screen,
     /// Thanh ứng dụng, và taskbar thật đang được cất đi. Thanh phải huỷ trước.
     dock: Option<Dock>,
+    /// Nhận biểu tượng của các ứng dụng chạy ngầm; còn sống khi thanh được dựng lại.
+    icons: Option<Rc<Icons>>,
     taskbar: Option<Taskbar>,
     peek_until: Option<Instant>,
     /// Menu chuột phải đang mở, và có phải của thanh ứng dụng không.
@@ -767,12 +779,14 @@ impl App {
             Ev::Theme => {
                 (self.transparency, self.motion) = preferences();
                 self.glass_changed();
+                self.set_bloom();
                 if let Some(d) = &mut self.dock { d.repaper(); }
                 if let Some(w) = &mut self.settings { w.set_theme(dark_mode()); }
             }
             Ev::Settings => self.open_settings(),
             Ev::TrayLost => {
                 self.tray.add();
+                if let Some(i) = &self.icons { i.renew(); }
                 if self.peek_until.is_none() { if let Some(t) = &mut self.taskbar { t.start(); } }
                 if let Some(d) = self.dock.as_mut().filter(|d| d.reserving()) { d.reserve(); }
             }
@@ -886,15 +900,24 @@ impl App {
     fn reopen_dock(&mut self) {
         self.dock = None;
         self.peek_until = None;
-        if self.cfg.dock == Bar::Off { self.taskbar = None; return; }
+        if self.cfg.dock == Bar::Off { (self.taskbar, self.icons) = (None, None); return; }
         if self.may_hide {
             match &mut self.taskbar { Some(t) => t.start(), None => self.taskbar = Some(Taskbar::hide(&self.dir)) }
         }
-        match Dock::new(&self.gpu, self.spot(), self.cfg.dock == Bar::Hide, self.may_hide, &self.dir) {
-            Ok(d) => { self.dock = Some(d); self.tell_dock(); }
+        // Khi thử nghiệm thì không động tới biểu tượng của các ứng dụng thật, trừ khi được yêu cầu.
+        let test = std::env::var("DW_TRAY").ok();
+        if self.icons.is_none() && (self.debug.is_none() || test.is_some()) { self.icons = Some(Rc::new(Icons::start(dock::WM_WORKER, self.debug.is_none() || test.as_deref() == Some("all")))); }
+        match Dock::new(&self.gpu, self.spot(), self.cfg.dock == Bar::Hide, self.may_hide, &self.dir, self.icons.clone()) {
+            Ok(d) => { self.dock = Some(d); self.set_bloom(); self.tell_dock(); }
             // Không có thanh thì phải trả taskbar lại ngay.
-            Err(e) => { self.taskbar = None; log::line(&format!("Không mở được thanh ứng dụng: {e}")); }
+            Err(e) => { (self.taskbar, self.icons) = (None, None); log::line(&format!("Không mở được thanh ứng dụng: {e}")); }
         }
+    }
+
+    fn set_bloom(&mut self) {
+        // Khi thử nghiệm thì không động tới cửa sổ thật của người dùng, trừ khi được yêu cầu.
+        let on = self.cfg.bloom && (self.debug.is_none() || std::env::var_os("DW_BLOOM").is_some());
+        if let Some(d) = &mut self.dock { d.set_bloom(on, self.motion); d.set_turn(self.cfg.turn); }
     }
 
     /// Cho thanh ứng dụng biết mức âm lượng và độ sáng hiện giờ.
@@ -970,6 +993,10 @@ impl App {
                 if !config::set_autostart(on) { log::line("Không đổi được mục tự chạy cùng Windows"); }
                 self.facts.autostart = config::autostart();
             }
+            Some(Action::PickFolder { files }) => {
+                self.share.files = files;
+                self.share.shell.ask(apps::Ask::Folder(if files { &self.cfg.save_files } else { &self.cfg.save_to }.clone()));
+            }
             Some(Action::OpenLog) => unsafe {
                 let dir = HSTRING::from(self.dir.as_os_str());
                 ShellExecuteW(None, w!("open"), &dir, None, None, SW_SHOWNORMAL);
@@ -994,6 +1021,7 @@ impl App {
         if !screen(&self.cfg).same(&self.screen) { self.rebuild(false)?; }
         if self.cfg.glass != old.glass { self.glass_changed(); }
         if self.cfg.dock != old.dock { self.reopen_dock(); }
+        self.set_bloom();
         self.check_fullscreen();
         self.sync();
         self.retarget();
@@ -1307,14 +1335,17 @@ fn run(debug: Option<PathBuf>, dir: PathBuf) -> Result<()> {
         let _bright = RegisterPowerSettingNotification(HANDLE(touch.0), &GUID_VIDEO_CURRENT_MONITOR_BRIGHTNESS, DEVICE_NOTIFY_WINDOW_HANDLE);
         SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, None, Some(on_window_event), 0, 0,
             WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+        SetWinEventHook(EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND, None, Some(on_window_event), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+        bloom::seen(GetForegroundWindow());
         let (transparency, motion) = preferences();
         let now = Instant::now();
         // Lần chạy trước bị tắt ngang giữa lúc gửi thì cửa sổ đang mượn vẫn còn trong suốt.
         chat::unveil_all();
+        bloom::recover();
         let share = share::Share::new(touch, &dir, debug.is_some());
         let mut app = App {
             share, inbox: None, press_at: (0.0, 0.0),
-            dock: None, taskbar: None, peek_until: None, menu: None, may_hide: debug.is_none() || std::env::var_os("DW_TASKBAR").is_some(),
+            dock: None, icons: None, taskbar: None, peek_until: None, menu: None, may_hide: debug.is_none() || std::env::var_os("DW_TASKBAR").is_some(),
             view, touch, screen, surface, gpu, cfg, dir, settings: None, facts: Facts { monitors: Vec::new(), autostart: false }, tray: Tray::new(touch, WM_TRAY),
             cap: None, cap_retry: now, ui, media, audio, on_ac, transparency, motion,
             w: Spring::at(IDLE_H), h: Spring::at(IDLE_H), open: Spring::at(0.0), liquid: Spring::at(0.0),

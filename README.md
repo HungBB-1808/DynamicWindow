@@ -1,3 +1,5 @@
+<img src="assets/logo.png" width="96" alt="Logo DynamicWindows">
+
 # DynamicWindows
 
 Đảo động cho Windows 11, viết bằng Rust, vẽ trực tiếp bằng GPU.
@@ -33,12 +35,16 @@ Bật sẵn, thay cho taskbar của Windows. Trong cài đặt có thể chọn 
 - Lấy sẵn các ứng dụng đã ghim trên taskbar, đúng thứ tự. Kéo để đổi chỗ, bấm chuột phải để ghim, bỏ ghim, chọn cửa sổ.
 - Bấm để mở, chuyển tới hoặc thu nhỏ. Bấm chuột giữa để mở thêm cửa sổ.
 - Kính lúp: tìm ứng dụng, không cần gõ dấu, hiểu chữ cái đầu (`vsc`) và tên tiếng Việt của ứng dụng có sẵn.
-- Nút mạng, Bluetooth, âm lượng ở bên phải mở **bảng điều khiển nhanh**: bật tắt Wi-Fi và Bluetooth, chỉnh âm lượng và độ sáng, chiếu hình, chụp hình, gọi lại taskbar trong 20 giây để dùng biểu tượng ẩn. Bấm mũi tên cạnh Wi-Fi hoặc Bluetooth để mở danh sách ngay trong bảng:
+- Nút mạng, Bluetooth, âm lượng ở bên phải mở **bảng điều khiển nhanh**: bật tắt Wi-Fi và Bluetooth, chỉnh âm lượng và độ sáng, chiếu hình, chụp hình, gọi lại taskbar gốc trong 20 giây. Bấm mũi tên cạnh Wi-Fi hoặc Bluetooth để mở danh sách ngay trong bảng:
   - **Wi-Fi:** xem mạng quanh đây, nối mạng đã lưu, gõ mật khẩu mạng mới, ngắt. Từ Windows 11 24H2, Windows chỉ cho xem các mạng khi quyền Vị trí đang bật; chưa có quyền thì bảng có nút dẫn tới đúng chỗ. Mạng công ty cần tài khoản thì mở phần cài đặt của Windows.
   - **Bluetooth:** tìm và ghép thiết bị mới, nối hoặc ngắt tai nghe và loa. Chuột, bàn phím, điện thoại tự nối khi được bật lên, Windows không cho ứng dụng ra lệnh nối.
+- **Ngôn ngữ gõ** (VI, EN...): bấm để chọn trong các ngôn ngữ và bàn phím đã cài trên máy. Nút chỉ hiện khi máy có từ hai kiểu gõ trở lên.
+- **Windows + phím cách** đi lần lượt qua mọi ngôn ngữ theo thứ tự cố định, giữ thêm Shift thì đi ngược. Windows vốn chỉ qua lại giữa hai thứ dùng gần nhất, nên khi máy có từ ba kiểu gõ, chương trình đón tổ hợp này trước Windows. Nó chỉ xét phím cách lúc phím Windows đang được giữ, không ghi lại phím nào, và tắt được trong cài đặt. Khi cửa sổ đang dùng chạy quyền quản trị thì vẫn là cách của Windows.
+- **Mũi tên lên**: các phần mềm đang chạy ngầm như UniKey, giống khay biểu tượng ẩn của Windows. Bảng chỉ có biểu tượng, rê chuột vào mới hiện tên. Biểu tượng đổi theo phần mềm (V hoặc E). Bấm, bấm đúp, bấm chuột phải đều được chuyển tới đúng phần mềm đó.
 - Nút chuông mở **bảng thông báo** riêng: các thông báo đang có, bấm để mở, xoá từng cái hoặc xoá hết, kèm lịch tháng. Chấm đỏ là có thông báo chưa xem.
 - Chiếu hình, chụp hình và Cài đặt vẫn mở phần có sẵn của Windows.
-- Bấm chuột phải vào chỗ trống: tạm hiện taskbar Windows, ví dụ để dùng biểu tượng ở khay hệ thống.
+- Bấm chuột phải vào chỗ trống: tạm hiện taskbar Windows.
+- **Cửa sổ chảy ra từ biểu tượng** khi mở ứng dụng và chảy ngược về đó khi thu nhỏ, uốn thành phễu như trên macOS. Bấm giữa chừng thì nó quay ngược lại từ chỗ đang đứng. Tắt được trong cài đặt. Hiệu ứng dùng vài hàm của Windows không có trong tài liệu; bản Windows nào không có thì trở về hiệu ứng mặc định. Cửa sổ luôn nằm trên cùng thì hiện như thường.
 
 Taskbar được trả lại khi thoát hoặc tắt thanh. Một tiến trình canh gác nhỏ trả lại taskbar nếu chương trình bị tắt ngang.
 
@@ -49,7 +55,7 @@ Kéo file, ảnh trên trang web hoặc đoạn chữ vào đảo. Hàng biểu 
 - **Giữ trên đảo:** để tạm trên khay. Mở đảo rồi kéo từng mục hoặc cả khay sang chỗ khác; bấm vào một mục để gửi, mở, lưu hoặc bỏ ra.
 - **Messenger, Zalo:** hiện những người và nhóm nhắn gần đây, bấm vào ai là gửi ngay cho người đó.
 - **Gmail:** mở sẵn thư mới, nội dung đã chép, bạn nhấn Ctrl+V để đính kèm.
-- **Lưu về máy:** ảnh vào thư mục Ảnh, thứ khác vào Tải xuống. **Sao chép:** đưa vào clipboard.
+- **Lưu về máy:** ảnh vào thư mục Ảnh, file khác vào Tải xuống. Đổi được từng nơi ở mục **Lưu ảnh vào** và **Lưu file vào** trong cài đặt. Trùng tên thì lưu thành bản mới, không ghi đè. Chưa lưu được cả một thư mục. **Sao chép:** đưa vào clipboard.
 
 Messenger cần Facebook hoặc Messenger đang mở trong Edge, Chrome, Brave, Cốc Cốc, Vivaldi hoặc Opera. Zalo cần bản cài trên máy đang mở (thu nhỏ cũng được, ẩn xuống khay thì không). Khi không có trang tin nhắn nào dùng được mà không đụng tới thẻ bạn đang xem, đảo mở một cửa sổ Messenger riêng bằng chính trình duyệt đó: cửa sổ vô hình, không có trên taskbar, và tự đóng sau khi gửi.
 
@@ -105,6 +111,10 @@ Tắt "Transparency effects" hoặc "Animation effects" trong Cài đặt Window
 | `src/answer.rs` | Trả lời hoặc mở tin qua chính thông báo của ứng dụng |
 | `src/quick.rs` | Bảng điều khiển nhanh, trang Wi-Fi, Bluetooth, thông báo và lịch |
 | `src/wifi.rs`, `src/blue.rs`, `src/notes.rs` | Mạng Wi-Fi, thiết bị Bluetooth, thông báo của Windows |
+| `src/lang.rs` | Ngôn ngữ và bàn phím đang dùng, đã cài |
+| `src/keys.rs` | Đón Windows + phím cách |
+| `src/icons.rs` | Khay phần mềm chạy ngầm: nhận biểu tượng rồi chuyển tiếp cho Windows |
+| `src/bloom.rs` | Cửa sổ chảy ra và về biểu tượng |
 | `src/menu.rs` | Menu chuột phải |
 | `src/own.rs` | Cửa sổ Messenger riêng, vô hình |
 | `src/helper.rs` | Tiến trình phụ dùng chung |
@@ -115,9 +125,9 @@ Tắt "Transparency effects" hoặc "Animation effects" trong Cài đặt Window
 
 `--debug <thư mục>` chạy một bản thử riêng: cài đặt, nhật ký và nhịp khung hình (`frames.txt`) nằm trong thư mục đó.
 
-Bản thử không đụng tới taskbar thật, trừ khi đặt biến môi trường `DW_TASKBAR`.
+Bản thử không đụng tới taskbar thật, trừ khi đặt biến môi trường `DW_TASKBAR`. `DW_TRAY=1` bật khay phần mềm chạy ngầm và `DW_BLOOM=1` bật hiệu ứng mở cửa sổ, `DW_KEYS=1` cho đón Windows + phím cách trong bản thử.
 
-`assets/icon.ps1` vẽ lại biểu tượng.
+`assets/icon.ps1` dựng `icon.ico` từ `logo.png`.
 
 ## Giấy phép
 

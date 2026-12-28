@@ -14,7 +14,7 @@ use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVE
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-const MAIN: PCWSTR = w!("Shell_TrayWnd");
+const MAIN: PCWSTR = crate::icons::CLASS;
 const OTHER: PCWSTR = w!("Shell_SecondaryTrayWnd");
 
 thread_local!(static HIDING: Cell<bool> = const { Cell::new(false) });
@@ -24,7 +24,7 @@ fn bars() -> Vec<HWND> {
     for class in [MAIN, OTHER] {
         let mut last = None;
         while let Ok(h) = unsafe { FindWindowExW(None, last, class, None) } {
-            v.push(h);
+            if !crate::icons::ours(h) { v.push(h); }
             last = Some(h);
         }
     }
@@ -32,7 +32,7 @@ fn bars() -> Vec<HWND> {
 }
 
 fn data() -> APPBARDATA {
-    APPBARDATA { cbSize: std::mem::size_of::<APPBARDATA>() as u32, hWnd: unsafe { FindWindowW(MAIN, None) }.unwrap_or_default(), ..Default::default() }
+    APPBARDATA { cbSize: std::mem::size_of::<APPBARDATA>() as u32, hWnd: crate::icons::real().unwrap_or_default(), ..Default::default() }
 }
 
 fn state() -> u32 { unsafe { SHAppBarMessage(ABM_GETSTATE, &mut data()) as u32 } }
@@ -130,5 +130,6 @@ pub fn guard(mut args: impl Iterator<Item = std::ffi::OsString>) {
     unsafe {
         if let Ok(p) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) { WaitForSingleObject(p, INFINITE); }
     }
+    crate::bloom::recover();
     if marker.exists() { restore(old, &marker); }
 }

@@ -17,7 +17,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 const W: f32 = 780.0;
-const H: f32 = 570.0;
+const H: f32 = 666.0;
 const EDGE: f32 = 24.0;
 const COL: f32 = (W - EDGE * 2.0 - 16.0) / 2.0;
 const ROW: f32 = 48.0;
@@ -54,7 +54,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
-pub enum Item { Glass, Dock, Size, Align, Gap, Monitor, Music, Levels, Timer, Battery, Mail, Peek, Fullscreen, Droplet, Autostart, Log, Reset }
+pub enum Item { Glass, Dock, Size, Align, Gap, Monitor, Music, Levels, Timer, Battery, Mail, Peek, Fullscreen, Droplet, Autostart, Log, Bloom, Turn, Save, Files, Reset }
 
 #[derive(Clone, PartialEq, Debug)]
 enum Kind {
@@ -63,6 +63,8 @@ enum Kind {
     /// Giá trị giữa hai nút lùi và tới.
     Step(String),
     Button(&'static str),
+    /// Thư mục đang chọn; đã đổi khỏi mặc định thì có thêm nút trả về.
+    Folder(String, bool),
 }
 
 struct Row { item: Item, label: &'static str, r: R, kind: Kind }
@@ -74,7 +76,7 @@ pub struct Facts {
     pub autostart: bool,
 }
 
-pub enum Action { Change(Config), Autostart(bool), OpenLog, Close }
+pub enum Action { Change(Config), Autostart(bool), OpenLog, PickFolder { files: bool }, Close }
 
 fn rows(c: &Config, f: &Facts) -> Vec<Row> {
     use Kind::*;
@@ -101,19 +103,30 @@ fn rows(c: &Config, f: &Facts) -> Vec<Row> {
         (Item::Fullscreen, "Tự ẩn khi có ứng dụng toàn màn hình", Toggle(c.fullscreen)),
         (Item::Droplet, "Kéo đảo lên thành giọt nước", Toggle(c.droplet)),
     ];
+    let folder = |p: &str, usual: &str| Folder(if p.is_empty() { usual.into() } else { short(p) }, !p.is_empty());
     let system = [
         (Item::Autostart, "Tự chạy cùng Windows", Toggle(f.autostart)),
         (Item::Log, "Nhật ký lỗi", Button("Mở thư mục")),
+        (Item::Bloom, "Cửa sổ bung ra từ biểu tượng", Toggle(c.bloom)),
+        (Item::Turn, "Win + cách qua mọi ngôn ngữ", Toggle(c.turn)),
+        (Item::Save, "Lưu ảnh vào", folder(&c.save_to, "Ảnh (mặc định)")),
+        (Item::Files, "Lưu file vào", folder(&c.save_files, "Tải xuống (mặc định)")),
     ];
     let row = |x: f32, y: f32| move |(i, (item, label, kind)): (usize, (Item, &'static str, Kind))|
         Row { item, label, kind, r: R { x, y: y + i as f32 * ROW, w: COL, h: ROW } };
     let mut v: Vec<Row> = left.into_iter().enumerate().map(row(EDGE, TOP + HEAD)).collect();
     v.extend(right.into_iter().enumerate().map(row(EDGE + COL + 16.0, TOP + HEAD)));
     for (i, (item, label, kind)) in system.into_iter().enumerate() {
-        v.push(Row { item, label, kind, r: R { x: EDGE + i as f32 * (COL + 16.0), y: SYSTEM + HEAD, w: COL, h: ROW } });
+        v.push(Row { item, label, kind, r: R { x: EDGE + (i % 2) as f32 * (COL + 16.0), y: SYSTEM + HEAD + (i / 2) as f32 * ROW, w: COL, h: ROW } });
     }
     v.push(Row { item: Item::Reset, label: "", kind: Button("Đặt lại mặc định"), r: R { x: W - EDGE - 170.0, y: H - 50.0, w: 170.0, h: 40.0 } });
     v
+}
+
+/// Đường dẫn dài thì chỉ giữ ổ đĩa và thư mục cuối.
+fn short(p: &str) -> String {
+    let last = p.trim_end_matches('\\').rsplit('\\').next().unwrap_or(p);
+    if p.chars().count() <= 26 || last == p { p.into() } else { format!("{}…\\{last}", p.get(..3).unwrap_or("")) }
 }
 
 impl Row {
@@ -134,6 +147,10 @@ impl Row {
             }
             Kind::Button(_) if self.label.is_empty() => vec![r.inset(4.0)],
             Kind::Button(_) => vec![mid(116.0, 30.0)],
+            Kind::Folder(_, own) => {
+                let all = mid(224.0, 30.0);
+                if *own { vec![R { w: 190.0, ..all }, R { x: all.x + 194.0, w: 30.0, ..all }] } else { vec![all] }
+            }
         }
     }
 }
@@ -161,6 +178,11 @@ fn act(item: Item, part: usize, c: &Config, f: &Facts) -> Option<Action> {
         Item::Fullscreen => n.fullscreen ^= true,
         Item::Droplet => n.droplet ^= true,
         Item::Autostart => return Some(Action::Autostart(!f.autostart)),
+        Item::Bloom => n.bloom ^= true,
+        Item::Turn => n.turn ^= true,
+        Item::Save | Item::Files if part == 0 => return Some(Action::PickFolder { files: item == Item::Files }),
+        Item::Save => n.save_to.clear(),
+        Item::Files => n.save_files.clear(),
         Item::Log => return Some(Action::OpenLog),
         Item::Reset => n = Config::default(),
     }
@@ -293,7 +315,7 @@ impl Window {
                 let part = match (&r.kind, side) {
                     (Kind::Choice(o, at), true) => if k == VK_LEFT { at.checked_sub(1)? } else { Some(at + 1).filter(|i| *i < o.len())? },
                     (Kind::Step(_), true) => (k == VK_RIGHT) as usize,
-                    (Kind::Toggle(_) | Kind::Button(_), false) => 0,
+                    (Kind::Toggle(_) | Kind::Button(_) | Kind::Folder(..), false) => 0,
                     _ => return None,
                 };
                 return act(r.item, part, c, f);
@@ -325,7 +347,7 @@ impl Window {
 
     fn paint(&self, g: &Painter, p: &Palette, rows: &[Row]) {
         g.from_left();
-        for (x, y, n, title) in [(EDGE, TOP, 7.0, "Giao diện"), (EDGE + COL + 16.0, TOP, 7.0, "Hiện trên đảo"), (EDGE, SYSTEM, 1.0, "Hệ thống"), (EDGE + COL + 16.0, SYSTEM, 1.0, "")] {
+        for (x, y, n, title) in [(EDGE, TOP, 7.0, "Giao diện"), (EDGE + COL + 16.0, TOP, 7.0, "Hiện trên đảo"), (EDGE, SYSTEM, 3.0, "Hệ thống"), (EDGE + COL + 16.0, SYSTEM, 3.0, "")] {
             g.text(title, Font::BodyBold, R { x: x + 4.0, y, w: COL, h: HEAD - 4.0 }, p.text, 0.95);
             g.rrect(R { x, y: y + HEAD, w: COL, h: n * ROW }, 10.0, p.card.0, p.card.1);
         }
@@ -362,6 +384,12 @@ impl Window {
                     }
                     g.text(value, Font::Mid, R { x: parts[0].x + 34.0, w: parts[1].x - parts[0].x - 38.0, ..parts[0] }, p.text, 0.9);
                 }
+                Kind::Folder(t, _) => {
+                    for (n, b) in parts.iter().enumerate() { g.rrect(*b, 8.0, p.text, if hot(n) { 0.18 } else { 0.08 }); }
+                    g.text("\u{E8B7}", Font::IconSmall, R { x: parts[0].x + 4.0, w: 28.0, ..parts[0] }, p.text, 0.8);
+                    g.text(t, Font::Body, R { x: parts[0].x + 36.0, w: parts[0].w - 44.0, ..parts[0] }, p.text, 0.92);
+                    if let Some(x) = parts.get(1) { g.text("\u{E777}", Font::IconTiny, *x, p.text, 0.9); }
+                }
                 Kind::Button(t) => {
                     g.rrect(parts[0], 8.0, p.text, if hot(0) { 0.18 } else { 0.08 });
                     g.text(t, Font::Mid, parts[0], p.text, 0.92);
@@ -390,7 +418,8 @@ mod tests {
 
     #[test]
     fn controls_fit_the_window_without_overlapping() {
-        let all: Vec<(Item, R)> = rows(&Config::default(), &facts()).iter().flat_map(|r| r.parts().into_iter().map(|p| (r.item, p)).collect::<Vec<_>>()).collect();
+        let c = Config { save_to: "D:\\a".into(), save_files: "D:\\b".into(), ..Default::default() };
+        let all: Vec<(Item, R)> = rows(&c, &facts()).iter().flat_map(|r| r.parts().into_iter().map(|p| (r.item, p)).collect::<Vec<_>>()).collect();
         for (i, (a, r)) in all.iter().enumerate() {
             assert!(r.x >= EDGE && r.x + r.w <= W - EDGE + 0.01 && r.y >= 0.0 && r.y + r.h <= H, "{a:?} {r:?}");
             for (b, s) in &all[i + 1..] {
@@ -408,6 +437,14 @@ mod tests {
         // Lùi hay tới từ màn hình chính đều vòng sang màn hình còn lại.
         assert_eq!(change(Item::Monitor, 0).monitor, "a");
         assert_eq!(change(Item::Monitor, 1).monitor, "a");
+        // Nút thứ hai của thư mục lưu trả về mặc định.
+        let own = Config { save_to: "D:\\a".into(), ..c.clone() };
+        assert!(matches!(act(Item::Save, 1, &own, &f), Some(Action::Change(n)) if n == c));
+        assert!(matches!(act(Item::Save, 0, &own, &f), Some(Action::PickFolder { files: false })));
+        let both = Config { save_files: "D:\\b".into(), ..own.clone() };
+        assert!(matches!(act(Item::Files, 1, &both, &f), Some(Action::Change(n)) if n == own));
+        assert!(matches!(act(Item::Files, 0, &both, &f), Some(Action::PickFolder { files: true })));
+        assert_eq!((short("D:\\Ảnh").as_str(), short("C:\\Users\\ai đó\\Pictures\\Ảnh mẫu\\").as_str()), ("D:\\Ảnh", "C:\\…\\Ảnh mẫu"));
         // Bấm lại lựa chọn hiện tại thì không có gì đổi.
         assert!(act(Item::Glass, 0, &c, &f).is_none());
     }

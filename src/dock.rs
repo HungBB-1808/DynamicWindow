@@ -1,8 +1,12 @@
 //! Thanh ứng dụng thay cho taskbar. Cùng cách làm với đảo: một cửa sổ chỉ để hiển thị,
 //! một cửa sổ vô hình nhận chuột, và ngủ hẳn khi không có gì chuyển động.
 use crate::apps::{self, Ask, Got, Icon, Id, Shell};
+use crate::bloom::{self, Bloom, Way};
 use crate::glass::Glass;
 use crate::gpu::{Bitmap, Font, Gpu, Painter, Params, Surface};
+use crate::icons::Icons;
+use crate::keys::Keys;
+use crate::lang::{self, Tongue};
 use crate::launcher::{self, Launcher};
 use crate::log;
 use crate::menu::Item;
@@ -13,9 +17,11 @@ use crate::ui::R;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 use windows::core::{w, Result};
 use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
@@ -36,27 +42,43 @@ const FLOAT: f32 = 8.0;
 const CANVAS: (f32, f32) = (1200.0, 150.0);
 /// Theo dõi nền thêm bao lâu sau khi có gì đó vừa đổi, rồi mới để ảnh đứng yên.
 const LINGER: Duration = Duration::from_millis(2500);
+/// Bảng đổi ngôn ngữ ở lại bao lâu sau lần bấm cuối.
+const SHUT: Duration = Duration::from_millis(1000);
 const HIDE_AFTER: Duration = Duration::from_millis(450);
-const WM_WORKER: u32 = WM_APP + 20;
+pub const WM_WORKER: u32 = WM_APP + 20;
 const WM_BAR: u32 = WM_APP + 21;
+const WM_TURN: u32 = WM_APP + 22;
 
 const WHITE: [f32; 3] = [1.0; 3];
 const AMBER: [f32; 3] = [1.0, 0.72, 0.25];
 
 #[derive(PartialEq)]
-pub enum Ev { Move(i32, i32), Leave, Down(i32), Up(i32), Middle(i32), Menu(i32), Window(u32, isize), Worker }
+pub enum Ev { Move(i32, i32), Leave, Down(i32), Up(i32), Middle(i32), Menu(i32), Window(u32, isize), Worker, Turn(bool) }
 
 thread_local!(static EVENTS: RefCell<VecDeque<Ev>> = const { RefCell::new(VecDeque::new()) });
 thread_local!(static HOOK: Cell<u32> = const { Cell::new(u32::MAX) });
+// Chỗ của biểu tượng ứng với từng cửa sổ, để trả lời ngay khi Windows hỏi lúc thu nhỏ.
+thread_local!(static HOMES: RefCell<Vec<(isize, RECT)>> = const { RefCell::new(Vec::new()) });
+// Hiệu ứng, và cửa sổ của thanh, để giấu cửa sổ ngay trong lúc Windows còn đứng chờ.
+thread_local!(static FLY: RefCell<Option<(Bloom, HWND)>> = const { RefCell::new(None) });
+/// Windows hỏi cửa sổ sắp thu nhỏ thì bay về đâu.
+const HOME: usize = 5;
 
 pub fn next_event() -> Option<Ev> { EVENTS.with_borrow_mut(|q| q.pop_front()) }
 
 fn push(e: Ev) {
     EVENTS.with_borrow_mut(|q| match (q.back_mut(), &e) {
         (Some(last @ Ev::Move(..)), Ev::Move(..)) => *last = e,
-        (Some(last), _) if *last == e => {}
+        (Some(last), _) if *last == e && !matches!(e, Ev::Turn(_)) => {}
         _ => q.push_back(e),
     });
+}
+
+fn home_of(h: HWND) -> Option<RECT> { HOMES.with_borrow(|v| v.iter().find(|i| i.0 == h.0 as isize).map(|i| i.1)) }
+
+/// Cửa sổ sắp mở lại: giấu nó ngay, rồi cho nó chảy ra từ biểu tượng. Sắp thu nhỏ thì phủ hình lên trước.
+pub fn turning(h: HWND, back: bool) {
+    if let (Some(r), Some((b, under))) = (home_of(h), FLY.with_borrow(|f| f.clone())) { b.turn(h, r, under, if back { Way::Back } else { Way::Away }, back); }
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -74,7 +96,18 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_RBUTTONUP => push(Ev::Menu(x)),
         WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
         WM_WORKER => push(Ev::Worker),
+        WM_TURN => push(Ev::Turn(wp.0 != 0)),
         WM_BAR => {}
+        _ if msg == HOOK.get() && wp.0 == HOME => {
+            // Tài liệu ghi RECT, nhưng Windows thật ra gửi và đọc bốn số 16 bit.
+            let ask = lp.0 as *mut (isize, [i16; 4]);
+            let h = HWND((*ask).0 as _);
+            let Some(mut r) = home_of(h) else { return LRESULT(0) };
+            // Trả lời một chỗ rỗng thì Windows bỏ luôn hiệu ứng của nó, chỉ còn hiệu ứng của mình.
+            if IsIconic(h).as_bool() && FLY.with_borrow(|f| f.clone()).is_some_and(|(b, under)| b.covers(h, r, under)) { r = RECT::default(); }
+            (*ask).1 = [r.left, r.top, r.right, r.bottom].map(|v| v as i16);
+            return LRESULT(1);
+        }
         _ if msg == HOOK.get() => push(Ev::Window(wp.0 as u32, lp.0)),
         _ => return DefWindowProcW(hwnd, msg, wp, lp),
     }
@@ -82,7 +115,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
-enum Kind { Search, App, Line, Quick, Bell }
+enum Kind { Search, App, Line, Tray, Lang, Quick, Bell }
 
 struct Slot {
     kind: Kind,
@@ -178,6 +211,19 @@ pub struct Dock {
     pub panel: Option<Panel>,
     radios: Radios,
     status: Status,
+    /// Nơi nhận biểu tượng của các ứng dụng chạy ngầm.
+    icons: Option<Rc<Icons>>,
+    /// Hiệu ứng mở cửa sổ từ biểu tượng.
+    bloom: Option<Bloom>,
+    /// Ngôn ngữ của cửa sổ đang gõ, và mã ngắn của nó.
+    tongue: (u16, String),
+    /// Vừa đổi sang cách gõ nào bằng phím, và lúc nào: các cửa sổ cần một chút thời gian mới theo kịp.
+    turned: Option<(Tongue, Instant)>,
+    turns: bool,
+    /// Chỉ có khi máy cài từ ba cách gõ.
+    keys: Option<Keys>,
+    /// Lúc bảng đổi ngôn ngữ tự đóng.
+    shut_at: Option<Instant>,
     volume: Option<(f32, bool)>,
     bright: Option<u8>,
     animating: bool,
@@ -196,7 +242,7 @@ fn window(ex: WINDOW_EX_STYLE, r: (i32, i32, i32, i32)) -> Result<HWND> {
 }
 
 impl Dock {
-    pub fn new(gpu: &Gpu, spot: Spot, auto: bool, reserve: bool, dir: &Path) -> Result<Self> {
+    pub fn new(gpu: &Gpu, spot: Spot, auto: bool, reserve: bool, dir: &Path, icons: Option<Rc<Icons>>) -> Result<Self> {
         unsafe {
             let m = spot.mon;
             let size = (((CANVAS.0 * spot.scale) as i32).min(m.right - m.left) & !1, (CANVAS.1 * spot.scale) as i32);
@@ -211,7 +257,7 @@ impl Dock {
             let mut shell = Shell::new(touch, WM_WORKER);
             shell.ask(Ask::Pins(dir.join("dock.txt")));
             let slots = vec![Slot::new(Kind::Search, "Tìm ứng dụng", ICON), Slot::new(Kind::Line, "", 1.0),
-                Slot::new(Kind::Quick, "Wi-Fi, Bluetooth, âm thanh", QUICK), Slot::new(Kind::Bell, "Thông báo và lịch", ICON)];
+                Slot::new(Kind::Tray, "Đang chạy ngầm", ICON), Slot::new(Kind::Quick, "Wi-Fi, Bluetooth, âm thanh", QUICK), Slot::new(Kind::Bell, "Thông báo và lịch", ICON)];
             let at = ((m.left + m.right - size.0) / 2 - m.left, m.bottom - size.1 - m.top);
             let glass = Glass::new(view, RECT { left: at.0, top: at.1, right: at.0 + size.0, bottom: at.1 + size.1 });
             let mut d = Self {
@@ -219,9 +265,10 @@ impl Dock {
                 active: GetForegroundWindow(), mouse: None, press: None, hide: Spring::at(1.0), width: Spring::at(200.0), label: Spring::at(0.0), named: 0,
                 full: false, away: false, hide_at: None, refresh_at: None, rest_at: None, placed: Cell::new((0, 0, 0, 0)), launcher: None,
                 glass, until: Instant::now(), look_at: Some(Instant::now()), behind: Vec::new(), read_to: notes::now(), lit: false, asked: None,
-                panel: None, radios: Radios::start(touch, WM_WORKER), status: Status::default(), volume: None, bright: None,
+                panel: None, radios: Radios::start(touch, WM_WORKER), status: Status::default(), icons, bloom: None, tongue: Default::default(), turned: None, turns: false, keys: None, shut_at: None, volume: None, bright: None,
                 animating: true, dirty: true, last: Instant::now(), snap: None,
             };
+            d.tongues();
             if reserve && !auto { d.reserve(); }
             d.reveal();
             // Tự ẩn thì vẫn ló ra một lúc, để người dùng biết nó ở đâu.
@@ -352,7 +399,7 @@ impl Dock {
                 if !self.shown() { self.reveal(); return None; }
                 let x = self.local(x);
                 let fresh = self.mouse.replace(x).is_none();
-                if fresh { self.place(); self.until = Instant::now() + LINGER; }
+                if fresh { self.listen(); self.place(); self.until = Instant::now() + LINGER; }
                 if let Some(i) = self.at(x) { self.named = i; }
                 self.drag(x);
                 self.wake();
@@ -381,11 +428,17 @@ impl Dock {
             },
             Ev::Menu(x) => return self.menu(self.at(self.local(x))),
             Ev::Window(code, h) => self.window_event(code, HWND(h as _)),
+            Ev::Turn(back) => self.turn(back),
             Ev::Worker => {
                 let mut mine = false;
                 while let Some(r) = self.radios.next() { mine = true; self.radio(r); }
                 // Mở ứng dụng từ một thông báo thì bảng cũng đóng lại.
                 if let Some(p) = self.panel.as_mut().and_then(|p| p.listen()) { self.panel = None; self.shell.ask(Ask::Open(p)); self.closed(); }
+                match (&self.icons, &mut self.panel) {
+                    (Some(i), Some(p)) if p.page() == Page::Tray => { mine = true; p.icons(i.list()); }
+                    (Some(i), _) => i.watch(self.touch, false),
+                    _ => {}
+                }
                 while let Some(g) = self.shell.next() { mine = false; self.got(g); }
                 if !mine && self.shell.idle() { self.rest_at = Some(Instant::now() + Duration::from_secs(3)); }
             }
@@ -397,7 +450,56 @@ impl Dock {
     pub fn stirred(&mut self) { if self.look_at.is_none() { self.look_at = Some(Instant::now() + Duration::from_millis(60)); } }
 
     /// Hình nền hoặc giao diện Windows vừa đổi.
-    pub fn repaper(&mut self) { self.until = Instant::now() + LINGER; }
+    pub fn repaper(&mut self) { self.until = Instant::now() + LINGER; self.tongues(); }
+
+    /// Chỉ cài một cách gõ thì không cần nút chọn, y như taskbar của Windows.
+    fn tongues(&mut self) {
+        self.listen();
+        let n = lang::list(self.tongue.0).len();
+        // Bản chạy thử không đụng tới bàn phím của người đang dùng máy, trừ khi được bảo.
+        let own = !std::env::args().any(|a| a == "--debug") || std::env::var_os("DW_KEYS").is_some();
+        if n < 3 || !self.turns { self.keys = None; } else if self.keys.is_none() && own { self.keys = Keys::start(self.touch, WM_TURN); }
+        let need = n > 1;
+        match self.slots.iter().position(|s| s.kind == Kind::Lang) {
+            Some(i) => self.slots[i].pinned = need,
+            None if need => {
+                let at = self.slots.iter().position(|s| s.kind == Kind::Quick).unwrap_or(0);
+                self.slots.insert(at, Slot::new(Kind::Lang, "Ngôn ngữ gõ", ICON));
+            }
+            None => {}
+        }
+        self.wake();
+    }
+
+    fn listen(&mut self) {
+        let l = lang::now();
+        if l != 0 && l != self.tongue.0 { self.tongue = (l, lang::tag(l)); self.wake(); }
+    }
+
+    /// Windows + phím cách: sang cách gõ kế tiếp, và cho thấy đang ở đâu trong danh sách.
+    fn turn(&mut self, back: bool) {
+        let h = unsafe { GetForegroundWindow() };
+        let mut v = lang::list(lang::now());
+        if let Some((t, _)) = self.turned.as_ref().filter(|t| t.1.elapsed() < Duration::from_millis(1500)) { lang::pick(&mut v, t); }
+        let Some(t) = v.get(lang::step(&v, back)).cloned() else { return };
+        if let Err(e) = lang::choose(&t, h) { return log::line(&format!("Không đổi được ngôn ngữ gõ: {e}")); }
+        lang::pick(&mut v, &t);
+        self.tongue = (t.code(), t.tag.clone());
+        self.turned = Some((t, Instant::now()));
+        self.refresh_at = Some(Instant::now() + Duration::from_millis(400));
+        self.wake();
+        // Đang xem phim hay chơi game toàn màn hình thì chỉ đổi, không hiện gì. Bảng khác đang mở cũng để yên.
+        if self.full { return; }
+        match &mut self.panel {
+            Some(p) if p.page() == Page::Switch => p.tongues(v),
+            Some(_) => return,
+            None => {
+                let i = self.slots.iter().position(|s| s.kind == Kind::Lang).unwrap_or(0);
+                self.show_panel(i, Page::Switch, v, Vec::new());
+            }
+        }
+        self.shut_at = Some(Instant::now() + SHUT);
+    }
 
     fn look(&mut self) {
         self.look_at = None;
@@ -427,14 +529,63 @@ impl Dock {
         self.glass.live().then_some(if busy { 16 } else { 33 })
     }
 
+    /// Có đón Windows + phím cách không.
+    pub fn set_turn(&mut self, on: bool) { if self.turns != on { self.turns = on; self.tongues(); } }
+
+    pub fn set_bloom(&mut self, on: bool, motion: bool) {
+        self.bloom = if !on || !motion { None } else { self.bloom.take().or_else(|| Some(Bloom::start())) };
+        FLY.set(self.bloom.clone().map(|b| (b, self.view)));
+        self.homes();
+    }
+
+    /// Chỗ của biểu tượng trên màn hình, đúng như đang vẽ. Thanh đang ẩn thì nằm ngay dưới mép.
+    fn home(&self, i: Option<usize>) -> RECT {
+        let (m, s) = (self.spot.mon, self.spot.scale * self.fit());
+        let (c, _) = layout(self.slots.iter().map(|s| (s.size.x, s.gap())));
+        let size = i.map_or(ICON, |i| self.slots[i].size.x.max(ICON * 0.8));
+        let at = i.or_else(|| self.slots.iter().position(|s| s.kind == Kind::Line)).map_or(0.0, |i| c[i]);
+        let x = (m.left + m.right) / 2 + (at * s) as i32;
+        let half = (size * s / 2.0) as i32;
+        let foot = if self.shown() { m.bottom - ((FLOAT + FOOT) * s) as i32 } else { m.bottom + 2 * half };
+        RECT { left: x - half, top: foot - 2 * half, right: x + half, bottom: foot }
+    }
+
+    /// Ghi lại chỗ của các biểu tượng cho lúc thu nhỏ.
+    fn homes(&self) {
+        let v = if self.bloom.is_none() || self.full || self.away { Vec::new() } else {
+            self.slots.iter().enumerate().flat_map(|(i, s)| { let r = self.home(Some(i)); s.wins.iter().map(move |h| (h.0 as isize, r)) }).collect()
+        };
+        HOMES.set(v);
+    }
+
+    /// Cửa sổ mới của ứng dụng: cho nó lớn dần từ biểu tượng.
+    fn grow(&mut self, h: HWND) {
+        if self.bloom.is_none() || self.full || self.away || !bloom::worthy(h) { return; }
+        let id = self.known.entry(h.0 as isize).or_insert_with(|| unsafe { apps::identify(h) }).clone();
+        let i = self.slots.iter().position(|s| s.kind == Kind::App && s.id.same(&id));
+        let mut from = self.home(i);
+        // Mở ở màn hình khác thì đi lên từ giữa mép dưới của màn hình đó.
+        let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        unsafe { let _ = GetMonitorInfoW(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &mut mi); }
+        let m = mi.rcMonitor;
+        if m != self.spot.mon {
+            let w = from.right - from.left;
+            from = RECT { left: (m.left + m.right - w) / 2, top: m.bottom - w, right: (m.left + m.right + w) / 2, bottom: m.bottom };
+        }
+        if let Some(b) = &mut self.bloom { b.open(h, from, self.view); }
+    }
+
     fn window_event(&mut self, code: u32, h: HWND) {
         const CREATED: u32 = 1;
         const DESTROYED: u32 = 2;
         const ACTIVE: u32 = 4;
+        const TONGUE: u32 = 8;
         const RUDE: u32 = 0x8004;
         const FLASH: u32 = 0x8006;
         self.stirred();
+        if let Some(i) = &self.icons { i.keep(); }
         match code {
+            TONGUE => self.refresh_at = Some(Instant::now() + Duration::from_millis(60)),
             ACTIVE | RUDE => {
                 // Windows gửi 0 khi vừa bấm lên chính các cửa sổ của mình: giữ nguyên.
                 if h.is_invalid() { return; }
@@ -449,7 +600,8 @@ impl Dock {
                     if h != active && !std::mem::replace(&mut s.alert, true) { s.jump(); self.wake(); }
                 }
             }
-            CREATED | DESTROYED => self.refresh_at = Some(Instant::now() + Duration::from_millis(60)),
+            CREATED => { self.grow(h); self.refresh_at = Some(Instant::now()); }
+            DESTROYED => self.refresh_at = Some(Instant::now() + Duration::from_millis(60)),
             _ => {}
         }
     }
@@ -466,7 +618,7 @@ impl Dock {
                 self.refresh();
             }
             Got::Installed(v) => if let Some(l) = &mut self.launcher { l.fill(v, &self.dir); },
-            Got::Opened(true) => {}
+            Got::Opened(true) | Got::Folder(_) => {}
             Got::Opened(false) => {
                 log::line("Không mở được một ứng dụng từ thanh");
                 for s in &mut self.slots { s.busy = None; }
@@ -502,6 +654,7 @@ impl Dock {
     /// Đọc lại các cửa sổ đang mở và gom theo ứng dụng.
     fn refresh(&mut self) {
         self.refresh_at = None;
+        self.listen();
         let wins = apps::windows(&mut self.known);
         for s in &mut self.slots { s.wins.clear(); }
         for (h, id) in wins {
@@ -530,6 +683,8 @@ impl Dock {
             Kind::Search => return self.search(),
             Kind::Quick => return self.quick(i, Page::Home),
             Kind::Bell => return self.quick(i, Page::Bell),
+            Kind::Lang => return self.quick(i, Page::Lang),
+            Kind::Tray => return self.quick(i, Page::Tray),
             Kind::Line => return,
             Kind::App => {}
         }
@@ -537,7 +692,7 @@ impl Dock {
             _ if s.wins.is_empty() => self.open(i),
             // Đang dùng cửa sổ duy nhất: thu nhỏ. Có nhiều cửa sổ: sang cái lâu chưa dùng nhất.
             Some(_) if s.wins.len() == 1 => unsafe {
-                if IsIconic(s.wins[0]).as_bool() { focus(s.wins[0]); } else { let _ = ShowWindowAsync(s.wins[0], SW_MINIMIZE); }
+                if IsIconic(s.wins[0]).as_bool() { focus(s.wins[0]); } else { minimize(s.wins[0]); }
             },
             Some(_) => focus(*s.wins.last().unwrap()),
             None => focus(s.wins[0]),
@@ -590,14 +745,23 @@ impl Dock {
 
     /// Mở hoặc đóng một bảng: điều khiển nhanh, hoặc thông báo và lịch.
     fn quick(&mut self, i: usize, page: Page) {
+        self.shut_at = None;
         if self.panel.take().is_some_and(|p| p.page() == page) { return self.closed(); }
         self.launcher = None;
+        if page == Page::Bell { self.read_to = notes::newest().max(self.read_to); } else if page == Page::Home { self.radios.read(true); }
+        self.listen();
+        let tongues = if page == Page::Lang { lang::list(self.tongue.0) } else { Vec::new() };
+        let icons = match &self.icons { Some(i) if page == Page::Tray => { i.watch(self.touch, true); i.list() } _ => Vec::new() };
+        self.show_panel(i, page, tongues, icons);
+    }
+
+    /// Mở bảng mọc lên từ nút thứ `i`.
+    fn show_panel(&mut self, i: usize, page: Page, tongues: Vec<Tongue>, icons: Vec<crate::icons::Entry>) {
         let (m, s) = (self.spot.mon, self.spot.scale);
         let (c, _) = layout(self.slots.iter().map(|s| (s.rest(), if s.rest() > 0.0 { GAP } else { 0.0 })));
         let x = (m.left + m.right) / 2 + (c[i] * s * self.fit()) as i32;
         let foot = m.bottom - ((BAR + FLOAT + 10.0) * s) as i32;
-        if page == Page::Bell { self.read_to = notes::newest().max(self.read_to); } else { self.radios.read(true); }
-        match Panel::open(x, foot, m, s, page, Levels { status: self.status.clone(), volume: self.volume, bright: self.bright }, (self.touch, WM_WORKER)) {
+        match Panel::open(x, foot, m, s, page, Levels { status: self.status.clone(), volume: self.volume, bright: self.bright, tongues, icons }, (self.touch, WM_WORKER)) {
             Ok(p) => self.panel = Some(p),
             Err(e) => log::line(&format!("Không mở được bảng điều khiển nhanh: {e}")),
         }
@@ -616,6 +780,18 @@ impl Dock {
             Act::Open(url) => { self.shell.ask(Ask::Open(url)); None }
             Act::Cast => { chord(VK_K); None }
             Act::Tray => Some(Action::Peek),
+            // Bảng tự đóng khi ứng dụng hiện cửa sổ hay menu của nó lên.
+            Act::Icon(key, how) => {
+                if self.icons.as_ref().is_some_and(|i| i.press(key, how).is_err()) {
+                    if let Some(p) = &mut self.panel { (p.fault, p.dirty) = (Some("Ứng dụng này chạy với quyền quản trị nên không bấm từ đây được".into()), true); }
+                }
+                return None;
+            }
+            Act::Lang(t) => {
+                if let Err(e) = lang::choose(&t, self.active) { log::line(&format!("Không đổi được ngôn ngữ gõ: {e}")); }
+                self.refresh_at = Some(Instant::now() + Duration::from_millis(120));
+                None
+            }
         };
         self.panel = None;
         self.closed();
@@ -626,6 +802,9 @@ impl Dock {
     pub fn panel_frame(&mut self, gpu: &Gpu, tint: f32, motion: bool, liquid: bool) -> Result<()> {
         let Some(mut q) = self.panel.take() else { return Ok(()) };
         for p in q.wants() { self.want(&p); }
+        let faces = q.faces();
+        self.pics.retain(|k, _| !k.starts_with("tray:") || faces.iter().any(|f| f.0 == *k));
+        for (k, i) in faces { self.pics.entry(k).or_insert_with(|| Pic::Raw((*i).clone())); }
         self.upload(gpu);
         let r = q.frame(gpu, &self.pics, tint, motion, liquid);
         self.panel = Some(q);
@@ -747,6 +926,12 @@ impl Dock {
         if lit != self.lit { self.lit = lit; self.wake(); }
         if let Some(p) = &mut self.panel { p.settle(); if p.page() == Page::Bell { self.read_to = notes::newest().max(self.read_to); } }
         if self.hide_at.is_some_and(|t| now >= t) { self.conceal(); }
+        if self.shut_at.is_some_and(|t| now >= t) {
+            // Còn giữ phím Windows thì còn đang chọn.
+            let held = unsafe { GetAsyncKeyState(VK_LWIN.0 as i32) < 0 || GetAsyncKeyState(VK_RWIN.0 as i32) < 0 };
+            self.shut_at = held.then(|| now + Duration::from_millis(150));
+            if !held && self.panel.as_ref().is_some_and(|p| p.page() == Page::Switch) { self.panel = None; self.closed(); self.wake(); }
+        }
         if self.rest_at.is_some_and(|t| now >= t) {
             self.rest_at = None;
             if self.launcher.is_none() && self.panel.is_none() {
@@ -757,7 +942,7 @@ impl Dock {
         false
     }
 
-    pub fn deadline(&self) -> Option<Instant> { self.refresh_at.into_iter().chain(self.look_at).chain(self.hide_at).chain(self.rest_at).chain(self.panel.as_ref().and_then(|p| p.deadline())).min() }
+    pub fn deadline(&self) -> Option<Instant> { self.refresh_at.into_iter().chain(self.look_at).chain(self.hide_at).chain(self.rest_at).chain(self.shut_at).chain(self.panel.as_ref().and_then(|p| p.deadline())).min() }
 
     pub fn waitable(&self) -> Option<HANDLE> { (self.animating || self.dirty).then_some(self.surface.waitable) }
 
@@ -795,6 +980,7 @@ impl Dock {
         self.animating = !still;
         self.dirty = false;
         self.upload(gpu);
+        if still { self.homes(); }
 
         let (s, k) = (self.spot.scale * self.fit(), self.surface.size);
         let half = [self.width.x / 2.0 * s, BAR / 2.0 * s];
@@ -829,10 +1015,10 @@ impl Dock {
             let show = (s.size.x / ICON).min(1.0);
             let r = R { x: x - size / 2.0, y: BAR - FOOT - s.size.x + (s.size.x - size) / 2.0 - s.hop.x.max(0.0), w: size, h: size };
             if s.kind == Kind::Quick { self.paint_quick(g, R { x: x - s.size.x / 2.0, y: BAR - FOOT - ICON, w: s.size.x, h: ICON }, press || self.panel.as_ref().is_some_and(|p| p.page() == Page::Home), over == Some(i)); continue; }
-            let glyph = match s.kind { Kind::Search => "\u{E721}", Kind::Bell => "\u{EA8F}", _ => "" };
+            let glyph = match s.kind { Kind::Search => "\u{E721}", Kind::Bell => "\u{EA8F}", Kind::Tray => "\u{E70E}", Kind::Lang => self.tongue.1.as_str(), _ => "" };
             if !glyph.is_empty() {
                 g.rrect(r, size * 0.26, WHITE, 0.13);
-                g.zoomed(r, ICON, |r| g.text(glyph, Font::IconBig, r, WHITE, 0.95));
+                g.zoomed(r, ICON, |r| g.text(glyph, match s.kind { Kind::Lang => Font::Chip, Kind::Tray => Font::Icon, _ => Font::IconBig }, r, WHITE, 0.95));
                 if s.kind == Kind::Bell && self.lit { g.circle(r.x + r.w * 0.76, r.y + r.h * 0.25, 4.0, [1.0, 0.27, 0.23], 1.0); }
                 continue;
             }
@@ -897,12 +1083,21 @@ impl Drop for Dock {
             let _ = DestroyWindow(self.view);
         }
         EVENTS.with_borrow_mut(|q| q.clear());
+        FLY.set(None);
+        HOMES.set(Vec::new());
+    }
+}
+
+fn minimize(h: HWND) {
+    match (home_of(h), FLY.with_borrow(|f| f.clone())) {
+        (Some(r), Some((b, under))) => b.minimize(h, r, under),
+        _ => unsafe { let _ = ShowWindowAsync(h, SW_MINIMIZE); },
     }
 }
 
 pub fn focus(h: HWND) {
     unsafe {
-        if IsIconic(h).as_bool() { let _ = ShowWindowAsync(h, SW_RESTORE); }
+        if IsIconic(h).as_bool() { turning(h, true); let _ = ShowWindowAsync(h, SW_RESTORE); }
         let _ = SetForegroundWindow(h);
     }
 }

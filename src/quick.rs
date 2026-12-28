@@ -3,9 +3,12 @@
 //! Hỏi và đổi trạng thái sóng có thể mất cả giây nên làm ở một luồng riêng; luồng đó ngủ, chỉ
 //! thức khi có lệnh hoặc khi Windows báo mạng hay Bluetooth vừa đổi.
 use crate::blue::{self, Blue};
+use crate::apps::Icon;
 use crate::dock::Pic;
 use crate::glass::Glass;
 use crate::gpu::{smooth, Font, Gpu, Painter, Params, Surface};
+use crate::icons::{Entry, Press};
+use crate::lang::Tongue;
 use crate::log;
 use crate::notes::{self, Notes};
 use crate::spring::Spring;
@@ -14,6 +17,7 @@ use crate::wifi::{self, Lock, Wifi};
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use windows::core::{w, Result};
 use windows::Devices::Bluetooth::{BluetoothConnectionStatus, BluetoothDevice, BluetoothLEDevice};
@@ -177,6 +181,10 @@ const GAP: f32 = 10.0;
 const TILE: f32 = 58.0;
 const SMALL: f32 = 62.0;
 const BAR: f32 = 38.0;
+/// Bảng ứng dụng chạy ngầm: mỗi biểu tượng một ô vuông.
+const CELL: f32 = 46.0;
+/// Bề ngang của bảng đổi ngôn ngữ.
+const SWITCH: f32 = 252.0;
 const INNER: f32 = W - 2.0 * PAD;
 /// Dòng tiêu đề của các trang con.
 const HEAD: f32 = 58.0;
@@ -200,19 +208,21 @@ const BLUE: [f32; 3] = [0.04, 0.52, 1.0];
 const RED: [f32; 3] = [1.0, 0.50, 0.46];
 
 #[derive(Clone, Copy, PartialEq, Debug)]
-pub enum Page { Home, Wifi, Blue, Bell }
+pub enum Page { Home, Wifi, Blue, Bell, Lang, Tray, Switch }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Hit { Toggle(Wave), List(Wave), Cast, Shot, Tray, Settings, Mute, Volume, Bright,
     Back, More, Row(usize), Near(usize), Field, Eye, Go, Seek, Yes, No, Allow,
     /// Bỏ một thông báo, bỏ hết, và lật lịch.
-    Gone(usize), Clear, Turn(i32) }
+    Gone(usize), Clear, Turn(i32),
+    /// Một ứng dụng chạy ngầm.
+    Icon(usize) }
 
 #[derive(PartialEq)]
-pub enum Ev { Move(i32, i32), Down(i32, i32), Up(i32, i32), Wheel(i32), Char(char), Key(u16), Leave, Close }
+pub enum Ev { Move(i32, i32), Down(i32, i32), Up(i32, i32), Right(i32, i32), Wheel(i32), Char(char), Key(u16), Leave, Close }
 
 #[derive(Clone, PartialEq, Debug)]
-pub enum Act { Close, Set(Wave, bool), Volume(f32), Mute, Bright(u8), Open(String), Cast, Tray }
+pub enum Act { Close, Set(Wave, bool), Volume(f32), Mute, Bright(u8), Open(String), Cast, Tray, Icon(u32, Press), Lang(Tongue) }
 
 thread_local!(static EVENTS: RefCell<VecDeque<Ev>> = const { RefCell::new(VecDeque::new()) });
 
@@ -235,6 +245,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         windows::Win32::UI::Controls::WM_MOUSELEAVE => push(Ev::Leave),
         WM_LBUTTONDOWN => { SetCapture(hwnd); push(Ev::Down(x, y)); }
         WM_LBUTTONUP => { let _ = ReleaseCapture(); push(Ev::Up(x, y)); }
+        WM_RBUTTONUP => push(Ev::Right(x, y)),
         WM_MOUSEWHEEL => push(Ev::Wheel((wp.0 >> 16) as i16 as i32)),
         WM_ACTIVATE if wp.0 & 0xffff == 0 => push(Ev::Close),
         WM_CLOSE => push(Ev::Close),
@@ -288,7 +299,7 @@ fn height(volume: bool, bright: bool) -> f32 { targets(volume, bright).last().ma
 
 /// Một dòng trong danh sách của trang con.
 #[derive(Clone, PartialEq, Debug)]
-enum Line { Spot(usize), Gear(usize), Near(usize), Note(usize), Title(&'static str), Say(String), Fault(String), Allow, Pin }
+enum Line { Spot(usize), Gear(usize), Near(usize), Note(usize), Tongue(usize), Icons(usize), Title(&'static str), Say(String), Fault(String), Allow, Pin }
 
 /// Phần đang xổ ra dưới mạng được chọn.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -313,6 +324,10 @@ pub struct Panel {
     gears: blue::View,
     notes: Option<Notes>,
     bell: notes::View,
+    tongues: Vec<Tongue>,
+    icons: Vec<Entry>,
+    /// Lần bấm trước vào một biểu tượng, để nhận ra bấm đúp.
+    tapped: Option<(u32, Instant)>,
     /// Các dòng chữ của từng thông báo, đã ngắt cho vừa bề ngang.
     words: HashMap<u32, Vec<String>>,
     /// Mạng đang xổ ra, và mật khẩu đang gõ.
@@ -334,6 +349,8 @@ pub struct Panel {
     h: Spring,
     fade: Spring,
     scroll: Spring,
+    /// Bề ngang của tấm kính; khung chứa nó thì rộng cố định.
+    w: Spring,
     /// Lưu khung kế tiếp ra file (chỉ dùng khi thử nghiệm).
     pub snap: Option<std::path::PathBuf>,
     pub dirty: bool,
@@ -341,7 +358,7 @@ pub struct Panel {
     last: Instant,
 }
 
-pub struct Levels { pub status: Status, pub volume: Option<(f32, bool)>, pub bright: Option<u8> }
+pub struct Levels { pub status: Status, pub volume: Option<(f32, bool)>, pub bright: Option<u8>, pub tongues: Vec<Tongue>, pub icons: Vec<Entry> }
 
 impl Panel {
     /// `x` là chỗ bảng mọc lên, `foot` là mép dưới của bảng.
@@ -353,21 +370,24 @@ impl Panel {
             let (cw, ch) = (((W + 2.0 * EDGE) * scale) as i32, ((room + 2.0 * EDGE) * scale) as i32);
             let left = (x - cw / 2).clamp(mon.left, (mon.right - cw).max(mon.left));
             let top = foot - ch + (EDGE * scale) as i32;
-            let hwnd = CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOPMOST | WS_EX_TOOLWINDOW, w!("DynamicWindowsQuick"), w!("Điều khiển nhanh"), WS_POPUP,
+            // Bảng đổi ngôn ngữ chỉ để nhìn: chuột đi xuyên qua, và người dùng vẫn gõ tiếp ở chỗ cũ.
+            let quiet = page == Page::Switch;
+            let ex = if quiet { WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TRANSPARENT } else { WINDOW_EX_STYLE(0) };
+            let hwnd = CreateWindowExW(ex | WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOPMOST | WS_EX_TOOLWINDOW, w!("DynamicWindowsQuick"), w!("Điều khiển nhanh"), WS_POPUP,
                 left, top, cw, ch, None, None, Some(inst), None)?;
-            let _ = ShowWindow(hwnd, SW_SHOW);
-            let _ = SetForegroundWindow(hwnd);
-            let _ = SetFocus(Some(hwnd));
+            let _ = ShowWindow(hwnd, if quiet { SW_SHOWNOACTIVATE } else { SW_SHOW });
+            if !quiet { let _ = SetForegroundWindow(hwnd); let _ = SetFocus(Some(hwnd)); }
             EVENTS.with_borrow_mut(|q| q.clear());
             let area = RECT { left: left - mon.left, top: top - mon.top, right: left - mon.left + cw, bottom: top - mon.top + ch };
             let mut p = Self { hwnd, boss, surface: None, scale, room, size: (cw as u32, ch as u32), glass: Glass::new(hwnd, area), page, root: page, status: now.status,
-                wifi: None, spots: Default::default(), blue: None, gears: Default::default(), notes: None, bell: Default::default(), words: HashMap::new(),
+                wifi: None, spots: Default::default(), blue: None, gears: Default::default(), notes: None, bell: Default::default(), tongues: now.tongues, icons: now.icons, tapped: None, words: HashMap::new(),
                 pick: None, key: String::new(), plain: false, turn: 0, volume: now.volume, bright: now.bright, bright_at: None, bright_late: None, fault: None, hot: None, press: None,
-                open: Spring::at(0.0), h: Spring::at(0.0), fade: Spring::at(1.0), scroll: Spring::at(0.0), snap: None, dirty: true, animating: true, last: Instant::now() };
+                open: Spring::at(0.0), h: Spring::at(0.0), fade: Spring::at(1.0), scroll: Spring::at(0.0), w: Spring::at(W), snap: None, dirty: true, animating: true, last: Instant::now() };
             p.open.to(1.0, 0.34, 0.80);
             p.go(page);
             p.fade.snap();
             p.h = Spring::at(p.tall());
+            p.w = Spring::at(p.wide());
             Ok(p)
         }
     }
@@ -385,7 +405,7 @@ impl Panel {
         self.fade.to(1.0, 0.26, 1.0);
         let (h, m) = self.boss;
         match page {
-            Page::Home => {}
+            Page::Home | Page::Lang | Page::Tray | Page::Switch => {}
             Page::Wifi => { self.spots = wifi::View { looking: true, ..Default::default() }; if self.status.wifi != Some(false) { self.wifi = Some(Wifi::start(h, m)); } }
             Page::Blue => { self.gears = blue::View { looking: true, ..Default::default() }; if self.status.bluetooth != Some(false) { self.blue = Some(Blue::start(h, m)); } }
             Page::Bell => { self.bell = notes::View { looking: true, ..Default::default() }; self.notes = Some(Notes::start(h, m)); }
@@ -406,6 +426,14 @@ impl Panel {
         if old.devices != self.status.devices { if let Some(b) = &self.blue { b.read(); } }
         self.wake();
     }
+
+    /// Danh sách ứng dụng chạy ngầm vừa đổi, ví dụ UniKey chuyển từ E sang V.
+    pub fn icons(&mut self, v: Vec<Entry>) { if self.icons != v { self.icons = v; self.wake(); } }
+
+    pub fn tongues(&mut self, v: Vec<Tongue>) { self.tongues = v; self.wake(); }
+
+    /// Khoá của từng hình cần có trên card đồ hoạ, kèm hình.
+    pub fn faces(&self) -> Vec<(String, Arc<Icon>)> { if self.page == Page::Tray { self.icons.iter().filter_map(|e| Some((face(e), e.icon.clone()?))).collect() } else { Vec::new() } }
 
     /// Bật hoặc tắt sóng thì danh sách phải theo.
     fn switched(&mut self, wifi: Option<bool>, bluetooth: Option<bool>) {
@@ -480,6 +508,11 @@ impl Panel {
                 if self.gears.seeking { add(Line::Title(if self.gears.near.is_empty() { "Đang tìm. Hãy bật chế độ ghép đôi trên thiết bị" } else { "Ở gần đây" }), 32.0); }
                 for i in 0..self.gears.near.len() { add(Line::Near(i), ROW); }
             }
+            Page::Lang | Page::Switch => for i in 0..self.tongues.len() { add(Line::Tongue(i), ROW); },
+            Page::Tray => {
+                if self.icons.is_empty() { add(Line::Say("Không có ứng dụng nào chạy ngầm".into()), CELL); }
+                for i in 0..self.icons.len().div_ceil(across(self.icons.len())) { add(Line::Icons(i), CELL); }
+            }
             Page::Bell => {
                 if self.bell.denied { add(Line::Say("Windows chưa cho đọc thông báo".into()), 48.0); add(Line::Allow, 46.0); }
                 else if self.bell.notes.is_empty() { add(Line::Say(if self.bell.looking { "Đang đọc thông báo…" } else { "Không có thông báo nào" }.into()), 60.0); }
@@ -500,11 +533,28 @@ impl Panel {
         }
     }
 
+    /// Bảng gọn: không tên, không nút, chỉ có danh sách.
+    fn bare(&self) -> bool { matches!(self.page, Page::Tray | Page::Switch) }
+
+    fn pad(&self) -> f32 { if self.bare() { 9.0 } else { PAD } }
+
+    /// Bề ngang tấm kính của trang này.
+    fn wide(&self) -> f32 {
+        match self.page {
+            Page::Switch => SWITCH,
+            Page::Tray if self.icons.is_empty() => 270.0,
+            Page::Tray => across(self.icons.len()) as f32 * CELL + 2.0 * self.pad(),
+            _ => W,
+        }
+    }
+
     /// Chỗ dành cho danh sách.
     fn list(&self) -> R {
         let all: f32 = self.lines().iter().map(|l| l.2).sum();
-        let most = if self.page == Page::Bell { NOTES } else { LIST }.min(self.room - HEAD - self.foot() - PAD);
-        R { x: PAD, y: HEAD, w: INNER, h: all.min(most.max(ROW)) }
+        let p = self.pad();
+        let head = if self.bare() { p } else { HEAD };
+        let most = if self.page == Page::Bell { NOTES } else { LIST }.min(self.room - head - self.foot() - p);
+        R { x: p, y: head, w: self.wide() - 2.0 * p, h: all.min(most.max(ROW)) }
     }
 
     /// Tháng đang xem trên lịch.
@@ -513,7 +563,7 @@ impl Panel {
     fn tall(&self) -> f32 {
         if self.page == Page::Home { return height(self.volume.is_some(), self.bright.is_some()); }
         let l = self.list();
-        l.y + l.h + self.foot() + PAD
+        l.y + l.h + self.foot() + self.pad()
     }
 
     fn reach(&self) -> f32 { (self.lines().iter().map(|l| l.2).sum::<f32>() - self.list().h).max(0.0) }
@@ -530,8 +580,9 @@ impl Panel {
                 v.push((Hit::Toggle(w), R { x: right - 46.0, y: 16.0, w: 46.0, h: 28.0 }));
                 v.push((Hit::More, R { x: right - 88.0, y: 14.0, w: 32.0, h: 32.0 }));
             }
+            Page::Lang => v.push((Hit::More, R { x: right - 32.0, y: 14.0, w: 32.0, h: 32.0 })),
             Page::Bell => if !self.bell.notes.is_empty() { v.push((Hit::Clear, R { x: right - 72.0, y: 15.0, w: 72.0, h: 30.0 })); },
-            Page::Home => {}
+            Page::Home | Page::Tray | Page::Switch => {}
         }
         let l = self.list();
         let mut add = |h: Hit, r: R| {
@@ -553,6 +604,8 @@ impl Panel {
                 }
                 Line::Gear(i) => add(Hit::Row(i), r),
                 Line::Near(i) => add(Hit::Near(i), r),
+                Line::Tongue(i) => add(Hit::Row(i), r),
+                Line::Icons(k) => { let n = across(self.icons.len()); for i in (k * n..self.icons.len()).take(n) { add(Hit::Icon(i), R { x: r.x + (i % n) as f32 * CELL, w: CELL, ..r }); } }
                 Line::Note(i) => { add(Hit::Gone(i), R { x: r.x + r.w - 32.0, y: r.y + 6.0, w: 28.0, h: 28.0 }); add(Hit::Row(i), r); }
                 Line::Allow => add(Hit::Allow, R { x: r.x + 60.0, w: r.w - 120.0, h: 36.0, ..r }),
                 Line::Pin => { let b = R { x: r.x + 10.0, y: r.y + 52.0, w: (r.w - 30.0) / 2.0, h: 34.0 }; add(Hit::No, b); add(Hit::Yes, R { x: b.x + b.w + 10.0, ..b }); }
@@ -568,7 +621,7 @@ impl Panel {
         v
     }
 
-    fn local(&self, x: i32, y: i32) -> (f32, f32) { (x as f32 / self.scale - EDGE, y as f32 / self.scale - EDGE - (self.room - self.h.x)) }
+    fn local(&self, x: i32, y: i32) -> (f32, f32) { (x as f32 / self.scale - EDGE - (W - self.w.x) / 2.0, y as f32 / self.scale - EDGE - (self.room - self.h.x)) }
 
     fn at(&self, x: f32, y: f32) -> Option<Hit> { self.targets().into_iter().find(|t| t.1.has(x, y)).map(|t| t.0) }
 
@@ -599,7 +652,7 @@ impl Panel {
             }
             Ev::Down(x, y) => {
                 let (x, y) = self.local(x, y);
-                if !(0.0..W).contains(&x) || !(0.0..self.h.x).contains(&y) { return Some(Act::Close); }
+                if !(0.0..self.w.x).contains(&x) || !(0.0..self.h.x).contains(&y) { return Some(Act::Close); }
                 self.press = self.at(x, y);
                 (self.fault, self.dirty) = (None, true);
                 if let Some(h @ (Hit::Volume | Hit::Bright)) = self.press { return self.slide(h, x); }
@@ -611,6 +664,10 @@ impl Panel {
                 // Các lần đặt sát nhau có thể bị trình điều khiển bỏ qua: gửi lại mức cuối.
                 if h == Hit::Bright { self.bright_at = Some(Instant::now()); return self.bright.map(Act::Bright); }
                 if self.at(x, y) == Some(h) { let a = self.click(h); self.wake(); return a; }
+            }
+            Ev::Right(x, y) => {
+                let (x, y) = self.local(x, y);
+                if let Some(Hit::Icon(i)) = self.at(x, y) { return self.icons.get(i).map(|e| Act::Icon(e.key, Press::Right)); }
             }
             Ev::Wheel(d) if self.page != Page::Home => {
                 let to = (self.scroll.target - d as f32 / 120.0 * 64.0).clamp(0.0, self.reach());
@@ -657,12 +714,20 @@ impl Panel {
             }
             Hit::List(w) => { self.go(if w == Wave::Wifi { Page::Wifi } else { Page::Blue }); return None; }
             Hit::Back => { self.go(self.root); return None; }
-            Hit::More => Act::Open(if self.page == Page::Wifi { "ms-settings:network-wifi" } else { "ms-settings:bluetooth" }.into()),
+            Hit::More => Act::Open(match self.page { Page::Wifi => "ms-settings:network-wifi", Page::Lang => "ms-settings:regionlanguage", _ => "ms-settings:bluetooth" }.into()),
             Hit::Allow => Act::Open(if self.page == Page::Bell { "ms-settings:privacy-notifications" } else { "ms-settings:privacy-location" }.into()),
             Hit::Settings => Act::Open("ms-settings:".into()),
             Hit::Shot => Act::Open("ms-screenclip:".into()),
             Hit::Cast => Act::Cast,
             Hit::Tray => Act::Tray,
+            Hit::Icon(i) => {
+                let key = self.icons.get(i)?.key;
+                let twice = std::time::Duration::from_millis(unsafe { GetDoubleClickTime() } as u64);
+                let again = self.tapped.take().is_some_and(|(k, t)| k == key && t.elapsed() < twice);
+                if !again { self.tapped = Some((key, Instant::now())); }
+                Act::Icon(key, if again { Press::Double } else { Press::Left })
+            }
+            Hit::Row(i) if self.page == Page::Lang => Act::Lang(self.tongues.get(i)?.clone()),
             Hit::Mute => { if let Some(v) = &mut self.volume { v.1 ^= true; } Act::Mute }
             Hit::Row(i) => { self.row(i); return None; }
             Hit::Go => return self.enter(),
@@ -699,7 +764,7 @@ impl Panel {
                 if g.sort == blue::Sort::Audio { b.link(&g.id, !g.on); }
             },
             Page::Bell => if let (Some(n), Some(t)) = (&self.notes, self.bell.notes.get(i)) { n.open(t.id); },
-            Page::Home => {}
+            Page::Home | Page::Lang | Page::Tray | Page::Switch => {}
         }
     }
 
@@ -739,9 +804,10 @@ impl Panel {
         self.last = now;
         let (tall, reach) = (self.tall(), self.reach());
         self.h.to(tall, 0.36, 0.84);
+        self.w.to(self.wide(), 0.36, 0.84);
         if self.scroll.target > reach { self.scroll.to(reach, 0.24, 1.0); }
         let mut still = self.glass.step(dt, motion);
-        for (s, eps) in [(&mut self.open, 0.002), (&mut self.fade, 0.004), (&mut self.h, 0.06), (&mut self.scroll, 0.06)] {
+        for (s, eps) in [(&mut self.open, 0.002), (&mut self.fade, 0.004), (&mut self.h, 0.06), (&mut self.w, 0.06), (&mut self.scroll, 0.06)] {
             if motion { s.step(dt); } else { s.snap(); }
             if s.settled(eps) { s.snap(); } else { still = false; }
         }
@@ -749,16 +815,16 @@ impl Panel {
         self.dirty = false;
         let (s, k, o) = (self.scale, self.surface.as_ref().unwrap(), self.open.x);
         // Bảng mọc lên từ thanh ứng dụng.
-        let half = [W / 2.0 * s * (0.88 + 0.12 * o), self.h.x.min(self.room + 8.0) / 2.0 * s * (0.80 + 0.20 * o)];
+        let half = [self.w.x / 2.0 * s * (0.88 + 0.12 * o), self.h.x.min(self.room + 8.0) / 2.0 * s * (0.80 + 0.20 * o)];
         let p = Params {
             canvas: [k.size.0 as f32, k.size.1 as f32],
             center: [k.size.0 as f32 / 2.0, k.size.1 as f32 - EDGE * s - half[1] + (1.0 - o) * 18.0 * s],
-            half, radius: 28.0 * s, scale: s, frost_tint: tint, open: 0.8, liquid: self.glass.amount(), ..Default::default()
+            half, radius: if self.bare() { 22.0 } else { 28.0 } * s, scale: s, frost_tint: tint, open: 0.8, bleed: if self.page == Page::Tray { EDGE * s } else { 0.0 }, liquid: self.glass.amount(), ..Default::default()
         };
         let snap = self.snap.take();
         gpu.draw(k, &p, self.glass.back(), snap.as_deref(), |g| {
             let a = o.clamp(0.0, 1.0) * smooth(0.0, 1.0, self.fade.x);
-            g.centred(W, 1.0);
+            g.centred(self.w.x, 1.0);
             if self.page == Page::Home { self.paint(g, a) } else { self.paint_list(g, pics, a) }
         })
     }
@@ -785,7 +851,7 @@ impl Panel {
                     g.text("\u{E76C}", Font::IconTiny, r, WHITE, 0.75 * a);
                 }
                 Hit::Cast | Hit::Shot | Hit::Tray | Hit::Settings => {
-                    let (icon, name) = match h { Hit::Cast => ("\u{EBC6}", "Chiếu hình"), Hit::Shot => ("\u{E722}", "Chụp hình"), Hit::Tray => ("\u{E70E}", "Biểu tượng ẩn"), _ => ("\u{E713}", "Cài đặt") };
+                    let (icon, name) = match h { Hit::Cast => ("\u{EBC6}", "Chiếu hình"), Hit::Shot => ("\u{E722}", "Chụp hình"), Hit::Tray => ("\u{E90E}", "Taskbar gốc"), _ => ("\u{E713}", "Cài đặt") };
                     g.rrect(r, 18.0, WHITE, (0.12 + lift) * a);
                     g.text(icon, Font::Icon, R { y: r.y + 8.0, h: 26.0, ..r }, WHITE, a);
                     g.text(name, Font::Tiny, R { x: r.x + 2.0, w: r.w - 4.0, y: r.y + 38.0, h: 17.0 }, WHITE, 0.8 * a);
@@ -828,7 +894,7 @@ impl Panel {
     fn paint_list(&self, g: &Painter, pics: &HashMap<String, Pic>, a: f32) {
         let hits = self.targets();
         let spot = |h: Hit| hits.iter().find(|t| t.0 == h).map(|t| t.1);
-        let name = match self.page { Page::Wifi => "Wi-Fi", Page::Blue => "Bluetooth", _ => "Thông báo" };
+        let name = match self.page { Page::Wifi => "Wi-Fi", Page::Blue => "Bluetooth", Page::Lang => "Ngôn ngữ gõ", Page::Tray | Page::Switch => "", _ => "Thông báo" };
         let x = if let Some(r) = spot(Hit::Back) {
             g.rrect(r.inset(2.0), 16.0, WHITE, (0.10 + self.lift(Hit::Back)) * a);
             g.text("\u{E72B}", Font::IconTiny, r, WHITE, 0.9 * a);
@@ -857,10 +923,26 @@ impl Panel {
         let reach = self.reach();
         if reach > 0.0 {
             let t = l.h * l.h / (l.h + reach);
-            g.rrect(R { x: W - 9.0, y: l.y + (l.h - t) * (self.scroll.x / reach).clamp(0.0, 1.0), w: 3.0, h: t }, 1.5, WHITE, 0.30 * a);
+            g.rrect(R { x: self.w.x - if self.bare() { 6.0 } else { 9.0 }, y: l.y + (l.h - t) * (self.scroll.x / reach).clamp(0.0, 1.0), w: 3.0, h: t }, 1.5, WHITE, 0.30 * a);
         }
         if let Some(r) = spot(Hit::Seek) { self.button(g, Hit::Seek, r, if self.gears.seeking { "Dừng tìm" } else { "Tìm thiết bị mới" }, false, a); }
         if self.page == Page::Bell { self.paint_month(g, l.y + l.h + GAP, a); }
+        if self.page == Page::Tray { self.paint_name(g, a); }
+    }
+
+    /// Tên của biểu tượng đang nằm dưới chuột, hoặc lý do vừa không bấm được, trong một nhãn nhỏ ngay
+    /// trên nó, giống nhãn của thanh ứng dụng.
+    fn paint_name(&self, g: &Painter, a: f32) {
+        let Some(h @ Hit::Icon(i)) = self.hot else { return };
+        let (Some(e), Some(c)) = (self.icons.get(i), self.targets().into_iter().find(|t| t.0 == h)) else { return };
+        let name = self.fault.as_deref().unwrap_or(caption(&e.tip));
+        let w = g.measure(name, Font::Mid).min(W - 24.0) + 22.0;
+        let side = (W - self.w.x) / 2.0 + EDGE - 6.0;
+        let x = (c.1.x + CELL / 2.0 - w / 2.0).clamp(-side, (self.w.x + side - w).max(-side));
+        let r = R { x, y: c.1.y - 26.0, w, h: 28.0 };
+        g.rrect(r, 9.0, [0.07, 0.075, 0.09], 0.95 * a);
+        g.outline(r.inset(0.5), 8.5, 1.0, WHITE, 0.14 * a);
+        g.text(name, Font::Mid, R { x: r.x + 6.0, w: r.w - 12.0, ..r }, WHITE, 0.95 * a);
     }
 
     /// Một mạng hoặc một thiết bị: biểu tượng tròn, tên, và dòng phụ.
@@ -935,6 +1017,21 @@ impl Panel {
                 let note = if self.gears.busy.as_ref() == Some(&d.id) { "Đang ghép…" } else { "Bấm để ghép" };
                 self.paint_row(g, Hit::Near(i), r, d.sort.icon(), false, &d.name, note, a);
             }
+            Line::Tongue(i) => {
+                let t = &self.tongues[i];
+                self.paint_row(g, Hit::Row(i), r, "", t.on, &t.name, &t.note, a);
+                g.text(&t.tag, Font::Chip, R { x: r.x + 8.0, y: r.y + 9.0, w: 36.0, h: 36.0 }, WHITE, a);
+                if t.on { g.text("\u{E73E}", Font::IconSmall, R { x: r.x + r.w - 36.0, y: r.y, w: 24.0, h: ROW }, WHITE, 0.9 * a); }
+            }
+            Line::Icons(k) => { let n = across(self.icons.len()); for (i, e) in self.icons.iter().enumerate().skip(k * n).take(n) {
+                let c = R { x: r.x + (i % n) as f32 * CELL, w: CELL, ..r };
+                let up = self.lift(Hit::Icon(i));
+                if up > 0.0 { g.rrect(c.inset(3.0), 13.0, WHITE, up * 2.4 * a); }
+                // Vẽ gần cỡ gốc: phóng to một hình 16 điểm chỉ làm nó nhoè.
+                let size = e.icon.as_ref().map_or(20.0, |p| (p.w as f32 / self.scale).clamp(20.0, 24.0)) * if self.press == Some(Hit::Icon(i)) { 0.92 } else { 1.0 };
+                let at = R { x: c.x + (CELL - size) / 2.0, y: c.y + (CELL - size) / 2.0, w: size, h: size };
+                if let Some(Pic::Ready(b)) = pics.get(&face(e)) { g.bitmap(b, at, a); }
+            } }
             Line::Note(i) => {
                 let n = &self.bell.notes[i];
                 let over = [Hit::Row(i), Hit::Gone(i)].contains(&self.hot.unwrap_or(Hit::Field));
@@ -981,6 +1078,14 @@ impl Panel {
     }
 }
 
+/// Tên ngắn của một biểu tượng chạy ngầm: dòng đầu trong lời chú thích của nó.
+fn caption(tip: &str) -> &str { tip.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("Không tên") }
+
+/// Số cột cho `n` biểu tượng: ít thì nằm một hàng, nhiều thì chọn cách xếp ít bỏ trống ô nhất.
+fn across(n: usize) -> usize { if n <= 5 { n.max(1) } else { (4..=6).rev().min_by_key(|c| n.div_ceil(*c) * c - n).unwrap_or(5) } }
+
+fn face(e: &Entry) -> String { format!("tray:{}:{}", e.key, e.turn) }
+
 fn weeks((y, m): (i32, u32)) -> u32 { let (first, days) = notes::month(y, m); (first + days).div_ceil(7) }
 
 /// Biểu tượng của ứng dụng gửi thông báo. Thông báo web thì lấy của trình duyệt.
@@ -1013,6 +1118,12 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn background_apps_fill_a_neat_grid() {
+        assert_eq!([1, 3, 5, 6, 7, 8, 9, 10, 12, 14, 18].map(across), [1, 3, 5, 6, 4, 4, 5, 5, 6, 5, 6]);
+        for n in 1..40 { let c = across(n); assert!(c as f32 * CELL + 18.0 <= W && n.div_ceil(c) * c - n <= 3, "{n}"); }
     }
 
     #[test]

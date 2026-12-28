@@ -42,8 +42,11 @@ pub struct Icon { pub w: u32, pub h: u32, pub px: Vec<u8> }
 pub enum Ask { Pins(PathBuf), Installed, Icon(String, i32),
     /// Hình xem trước của nội dung file, trả lời như Icon.
     Thumb(String, i32),
-    Open(String) }
+    Open(String),
+    /// Cho người dùng chọn một thư mục, bắt đầu từ thư mục này.
+    Folder(String) }
 pub enum Got {
+    Folder(Option<String>),
     Pins(Vec<Pin>),
     Installed(Vec<Pin>),
     Icon(String, Option<String>, Option<Icon>),
@@ -69,6 +72,7 @@ impl Shell {
             Ask::Icon(p, px) => format!("I{px}\t{p}\n"),
             Ask::Thumb(p, px) => format!("T{px}\t{p}\n"),
             Ask::Open(p) => format!("O0\t{p}\n"),
+            Ask::Folder(p) => format!("F0\t{p}\n"),
         });
     }
 
@@ -88,6 +92,7 @@ fn write_got(w: &mut impl Write, g: &Got) -> std::io::Result<()> {
         Got::Pins(v) => { w.write_all(b"P")?; put_pins(w, v)?; }
         Got::Installed(v) => { w.write_all(b"L")?; put_pins(w, v)?; }
         Got::Opened(ok) => w.write_all(&[b'O', *ok as u8])?,
+        Got::Folder(p) => { w.write_all(b"F")?; put(w, p.as_deref().unwrap_or("").as_bytes())?; }
         Got::Icon(p, n, i) => {
             w.write_all(b"I")?;
             put(w, p.as_bytes())?;
@@ -114,6 +119,7 @@ fn read_got(r: &mut impl Read) -> Option<Got> {
         b'P' => Got::Pins(get_pins(r)?),
         b'L' => Got::Installed(get_pins(r)?),
         b'O' => { r.read_exact(&mut tag).ok()?; Got::Opened(tag[0] != 0) }
+        b'F' => Got::Folder(Some(get_text(r)?).filter(|p| !p.is_empty())),
         b'I' => {
             let (path, name, w, px) = (get_text(r)?, get_text(r)?, get_num(r)?, get(r)?);
             let h = if w > 0 { px.len() as u32 / 4 / w } else { 0 };
@@ -134,11 +140,22 @@ pub fn serve() {
                 b'P' => Got::Pins(pins(Path::new(arg))),
                 b'L' => Got::Installed(installed().unwrap_or_default()),
                 b'O' => Got::Opened(launch(arg)),
+                b'F' => Got::Folder(folder(arg).ok()),
                 k => Got::Icon(arg.into(), name(arg), icon(arg, head[1..].parse().unwrap_or(48), if k == b'T' { SIIGBF_RESIZETOFIT } else { SIIGBF_ICONONLY }).ok()),
             }
         };
         if write_got(&mut out, &g).is_err() { break; }
     }
+}
+
+/// Hộp chọn thư mục của Windows.
+unsafe fn folder(from: &str) -> Result<String> {
+    let d: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
+    d.SetOptions(d.GetOptions()? | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM)?;
+    d.SetTitle(windows::core::w!("Chọn nơi lưu"))?;
+    if let Ok(i) = SHCreateItemFromParsingName::<_, _, IShellItem>(&HSTRING::from(if from.is_empty() { "shell:My Pictures" } else { from }), None) { let _ = d.SetFolder(&i); }
+    d.Show(None)?;
+    Ok(take(d.GetResult()?.GetDisplayName(SIGDN_FILESYSPATH)?))
 }
 
 unsafe fn take(p: PWSTR) -> String {
@@ -316,13 +333,13 @@ unsafe fn eligible(h: HWND) -> bool {
     }
     let mut cloaked = 0u32;
     let _ = DwmGetWindowAttribute(h, DWMWA_CLOAKED, (&raw mut cloaked).cast(), 4);
-    cloaked == 0
+    cloaked == 0 || crate::bloom::growing(h)
 }
 
 /// Mã AUMID mà cửa sổ tự khai.
 pub fn code(h: HWND) -> Option<String> { unsafe { SHGetPropertyStoreForWindow::<IPropertyStore>(h).ok().and_then(|s| aumid(&s)) } }
 
-unsafe fn identify(h: HWND) -> Id {
+pub unsafe fn identify(h: HWND) -> Id {
     let aumid = code(h);
     let exe = exe(h);
     // Cửa sổ thư mục không tự khai mã, nên gán đúng mã của biểu tượng ghim.

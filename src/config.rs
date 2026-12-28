@@ -46,12 +46,20 @@ pub struct Config {
     /// Cho phép kéo đảo lên thành giọt nước, và hiện có đang là giọt nước không.
     pub droplet: bool,
     pub dropped: bool,
+    /// Cửa sổ mở ra từ biểu tượng của nó và thu về đó.
+    pub bloom: bool,
+    /// Thư mục lưu ảnh; rỗng là thư mục Ảnh của Windows.
+    pub save_to: String,
+    /// Thư mục lưu các file khác; rỗng là Tải xuống.
+    pub save_files: String,
+    /// Windows + phím cách đi lần lượt qua mọi ngôn ngữ gõ.
+    pub turn: bool,
 }
 
 impl Default for Config {
     fn default() -> Self {
         Self { glass: Glass::Auto, dock: Dock::Show, size: 100, align: Align::Center, gap: 8, monitor: String::new(),
-            music: true, levels: true, timer: true, battery: true, mail: true, peek: true, fullscreen: true, droplet: true, dropped: false }
+            music: true, levels: true, timer: true, battery: true, mail: true, peek: true, fullscreen: true, droplet: true, dropped: false, bloom: true, save_to: String::new(), save_files: String::new(), turn: true }
     }
 }
 
@@ -81,6 +89,10 @@ impl Config {
                 "fullscreen" => c.fullscreen = flag(c.fullscreen),
                 "droplet" => c.droplet = flag(c.droplet),
                 "dropped" => c.dropped = flag(c.dropped),
+                "bloom" => c.bloom = flag(c.bloom),
+                "save" => c.save_to = v.into(),
+                "files" => c.save_files = v.into(),
+                "turn" => c.turn = flag(c.turn),
                 _ => {}
             }
         }
@@ -93,9 +105,9 @@ impl Config {
         let glass = match self.glass { Glass::Auto => "auto", Glass::Liquid => "liquid", Glass::Frosted => "frosted" };
         let dock = match self.dock { Dock::Off => "off", Dock::Show => "show", Dock::Hide => "hide" };
         let align = match self.align { Align::Left => "left", Align::Center => "center", Align::Right => "right" };
-        format!("v=2\nglass={glass}\ndock={dock}\nsize={}\nalign={align}\ngap={}\nmonitor={}\nmusic={}\nlevels={}\ntimer={}\nbattery={}\nmail={}\npeek={}\nfullscreen={}\ndroplet={}\ndropped={}\n",
+        format!("v=2\nglass={glass}\ndock={dock}\nsize={}\nalign={align}\ngap={}\nmonitor={}\nmusic={}\nlevels={}\ntimer={}\nbattery={}\nmail={}\npeek={}\nfullscreen={}\ndroplet={}\ndropped={}\nbloom={}\nsave={}\nfiles={}\nturn={}\n",
             self.size, self.gap, self.monitor, self.music as u8, self.levels as u8, self.timer as u8, self.battery as u8, self.mail as u8, self.peek as u8, self.fullscreen as u8,
-            self.droplet as u8, self.dropped as u8)
+            self.droplet as u8, self.dropped as u8, self.bloom as u8, self.save_to, self.save_files, self.turn as u8)
     }
 
     pub fn load(dir: &Path) -> Self {
@@ -156,7 +168,7 @@ mod tests {
     #[test]
     fn survives_a_round_trip() {
         let c = Config { glass: Glass::Frosted, dock: Dock::Hide, size: 115, align: Align::Right, gap: 3, monitor: r"\\?\DISPLAY#X=1".into(),
-            music: false, levels: false, timer: true, battery: false, mail: false, peek: false, fullscreen: false, droplet: false, dropped: true };
+            music: false, levels: false, timer: true, battery: false, mail: false, peek: false, fullscreen: false, droplet: false, dropped: true, bloom: false, save_to: r"D:\Ảnh của tôi = 1".into(), save_files: r"E:\Tệp".into(), turn: false };
         assert_eq!(Config::parse(&c.text()), c);
     }
 
