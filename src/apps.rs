@@ -152,7 +152,7 @@ pub fn serve() {
 unsafe fn folder(from: &str) -> Result<String> {
     let d: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
     d.SetOptions(d.GetOptions()? | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM)?;
-    d.SetTitle(windows::core::w!("Chọn nơi lưu"))?;
+    d.SetTitle(&windows::core::HSTRING::from(tr!("Chọn nơi lưu", "Choose where to save")))?;
     if let Ok(i) = SHCreateItemFromParsingName::<_, _, IShellItem>(&HSTRING::from(if from.is_empty() { "shell:My Pictures" } else { from }), None) { let _ = d.SetFolder(&i); }
     d.Show(None)?;
     Ok(take(d.GetResult()?.GetDisplayName(SIGDN_FILESYSPATH)?))

@@ -196,7 +196,7 @@ fn work(own: Sender<Ask>, asked: Receiver<Ask>, send: impl Fn(&View) -> bool) {
         Ok(r) => r,
         Err(e) => {
             log::line(&format!("Không hỏi được Wi-Fi: mã {e}"));
-            (v.looking, v.fault) = (false, Some("Máy này không có Wi-Fi, hoặc Windows chưa bật dịch vụ Wi-Fi".into()));
+            (v.looking, v.fault) = (false, Some(tr!("Máy này không có Wi-Fi, hoặc Windows chưa bật dịch vụ Wi-Fi", "This PC has no Wi-Fi, or the Windows Wi-Fi service is off").into()));
             send(&v);
             return;
         }
@@ -225,7 +225,7 @@ fn work(own: Sender<Ask>, asked: Receiver<Ask>, send: impl Fn(&View) -> bool) {
             let mut change = Instant::now() >= scan;
             match ask {
                 Some(Ask::Close) => return,
-                Some(Ask::Leave) => { v.fault = None; let r = unsafe { WlanDisconnect(radio.h, &radio.id, None) }; if r != 0 { v.fault = Some("Windows chưa ngắt được mạng này".into()); change = true; } }
+                Some(Ask::Leave) => { v.fault = None; let r = unsafe { WlanDisconnect(radio.h, &radio.id, None) }; if r != 0 { v.fault = Some(tr!("Windows chưa ngắt được mạng này", "Windows couldn't disconnect this network").into()); change = true; } }
                 Some(Ask::Join(name, key)) => {
                     v.fault = None;
                     change = true;
@@ -243,7 +243,7 @@ fn work(own: Sender<Ask>, asked: Receiver<Ask>, send: impl Fn(&View) -> bool) {
                     if r == 0 { join = Some(Join { name, profile: to, fresh, since: Instant::now() }); }
                     else {
                         if fresh { unsafe { WlanDeleteProfile(radio.h, &radio.id, &HSTRING::from(&to), None); } }
-                        v.fault = Some("Windows không nối được mạng này".into());
+                        v.fault = Some(tr!("Windows không nối được mạng này", "Windows couldn't join this network").into());
                     }
                 }
                 Some(Ask::Event(code, why, name)) => {
@@ -258,13 +258,13 @@ fn work(own: Sender<Ask>, asked: Receiver<Ask>, send: impl Fn(&View) -> bool) {
                             log::line(&format!("Chưa nối được Wi-Fi: lý do {why}"));
                             if j.fresh { unsafe { WlanDeleteProfile(radio.h, &radio.id, &HSTRING::from(&j.profile), None); } }
                             v.stuck = Some(j.name.clone()).filter(|_| !j.fresh);
-                            v.fault = Some(if j.fresh { "Không nối được. Hãy xem lại mật khẩu".into() } else { format!("Không nối được “{}”", j.name) });
+                            v.fault = Some(if j.fresh { tr!("Không nối được. Hãy xem lại mật khẩu", "Couldn't connect. Check the password").into() } else { trf!("Không nối được “{}”", "Couldn't connect to “{}”", j.name) });
                         }
                     } else { change |= done; }
                 }
                 None => if join.as_ref().is_some_and(|j| j.since.elapsed() > PATIENCE) {
                     let j = join.take().unwrap();
-                    v.fault = Some(format!("“{}” không trả lời", j.name));
+                    v.fault = Some(trf!("“{}” không trả lời", "“{}” isn't responding", j.name));
                 },
             }
             if change { break; }
@@ -293,7 +293,7 @@ fn pretend(asked: Receiver<Ask>, send: impl Fn(&View) -> bool) {
                 if !send(&v) { return; }
                 std::thread::sleep(Duration::from_millis(900));
                 v.joining = None;
-                if key.as_deref() == Some("sai-mat-khau") { v.fault = Some("Không nối được. Hãy xem lại mật khẩu".into()); }
+                if key.as_deref() == Some("sai-mat-khau") { v.fault = Some(tr!("Không nối được. Hãy xem lại mật khẩu", "Couldn't connect. Check the password").into()); }
                 else { for s in &mut v.spots { s.on = s.name == name; s.saved |= s.on; } v.spots.sort_by_key(|s| !s.on); }
             }
             Ask::Event(..) => {}

@@ -40,7 +40,7 @@ impl Item {
 
 /// Tên gọi chung của những thứ đang cầm.
 pub fn title(v: &[Item]) -> String {
-    match v { [one] => one.name(), _ => format!("{} mục", v.len()) }
+    match v { [one] => one.name(), _ => trf!("{} mục", "{} items", v.len()) }
 }
 
 #[derive(PartialEq, Debug)]
@@ -118,7 +118,7 @@ fn clean(name: &str) -> String {
     let base = stem.split('.').next().unwrap_or("").to_uppercase();
     let device = ["CON", "PRN", "AUX", "NUL"].contains(&base.as_str())
         || (base.len() == 4 && (base.starts_with("COM") || base.starts_with("LPT")) && base.ends_with(|c: char| c.is_ascii_digit()));
-    match (stem.is_empty(), device) { (true, _) => format!("tệp{ext}"), (_, true) => format!("_{stem}{ext}"), _ => format!("{stem}{ext}") }
+    match (stem.is_empty(), device) { (true, _) => trf!("tệp{ext}", "file{ext}"), (_, true) => format!("_{stem}{ext}"), _ => format!("{stem}{ext}") }
 }
 
 /// Mở file mới, thêm số nếu trùng tên. Không bao giờ ghi đè.
@@ -159,12 +159,12 @@ pub fn save_copies(items: &[Item], own: [&Path; 2], test: Option<&Path>) -> std:
         }
     }
     let mut places: Vec<String> = Vec::new();
-    for (i, usual) in [(true, "Ảnh"), (false, "Tải xuống")] {
+    for (i, usual) in [(true, tr!("Ảnh", "Pictures")), (false, tr!("Tải xuống", "Downloads"))] {
         if !items.iter().any(|x| x.image() == i) { continue; }
         let p = own[if i { 0 } else { 1 }].map_or(usual.into(), |p| p.file_name().unwrap_or(p.as_os_str()).to_string_lossy().into_owned());
         if !places.contains(&p) { places.push(p); }
     }
-    Ok(places.join(" và "))
+    Ok(places.join(tr!(" và ", " and ")))
 }
 
 fn wide(p: &Path) -> Vec<u16> { use std::os::windows::ffi::OsStrExt; p.as_os_str().encode_wide().chain([0]).collect() }
@@ -311,7 +311,7 @@ unsafe fn peek(d: &IDataObject) -> Option<String> {
         [] if has(d, wants(CF_UNICODETEXT.0, -1, TYMED_HGLOBAL)) => text(d).map(|t| t.split_whitespace().take(12).collect::<Vec<_>>().join(" ")),
         [] => None,
         [one] => Some(one.clone()),
-        v => Some(format!("{} mục", v.len())),
+        v => Some(trf!("{} mục", "{} items", v.len())),
     }
 }
 

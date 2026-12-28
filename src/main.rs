@@ -4,6 +4,10 @@
 //! viên thuốc để nhận chuột. Khi đứng yên, vòng lặp ngủ hẳn, không vẽ gì.
 #![windows_subsystem = "windows"]
 
+// Đứng đầu vì các phần sau dùng macro của nó.
+#[macro_use]
+mod words;
+
 mod answer;
 mod apps;
 mod bloom;
@@ -32,6 +36,7 @@ mod popup;
 mod quick;
 mod reply;
 mod settings;
+mod setup;
 mod share;
 mod shelf;
 mod spring;
@@ -41,6 +46,7 @@ mod taskbar;
 mod timer;
 mod tray;
 mod ui;
+mod update;
 mod wifi;
 
 use capture::Capture;
@@ -117,6 +123,7 @@ const WM_TRAY: u32 = WM_APP + 6;
 const WM_SETTINGS: u32 = WM_APP + 7;
 /// Có trả lời từ tiến trình phụ; chỉ để đánh thức vòng lặp.
 const WM_CHAT: u32 = WM_APP + 8;
+const WM_UPDATE: u32 = WM_APP + 60;
 const TIMER_CLOCK: usize = 1;
 
 #[derive(PartialEq)]
@@ -148,7 +155,9 @@ enum Ev {
 thread_local!(static EVENTS: RefCell<VecDeque<Ev>> = const { RefCell::new(VecDeque::new()) });
 
 // Tên cửa sổ, cũng là khoá để chỉ một bản chạy. Bản thử nghiệm dùng tên riêng.
-thread_local!(static NAME: Cell<PCWSTR> = const { Cell::new(w!("DynamicWindows")) });
+const REAL_NAME: PCWSTR = w!("DynamicWindows");
+const TEST_NAME: PCWSTR = w!("DynamicWindows.Test");
+thread_local!(static NAME: Cell<PCWSTR> = const { Cell::new(REAL_NAME) });
 thread_local!(static TRAY_LOST: Cell<u32> = const { Cell::new(u32::MAX) });
 
 fn push(e: Ev) {
@@ -313,6 +322,9 @@ struct App {
     settings: Option<settings::Window>,
     facts: Facts,
     tray: Tray,
+    /// Đang canh bản mới, và số của bản mới nếu có.
+    update: Option<update::Update>,
+    fresh: Option<String>,
     cap: Option<Capture>,
     /// Không thử chụp lại trước thời điểm này (sau khi lỗi).
     cap_retry: Instant,
@@ -769,7 +781,11 @@ impl App {
             }
             Ev::Foreground => { self.follow_foreground(); self.check_fullscreen(); self.raise(); }
             Ev::Resized => { self.check_fullscreen(); if let Some(d) = &mut self.dock { d.stirred(); } }
-            Ev::Menu => self.show_menu(vec![(1, "Cài đặt…".into()), (0, String::new()), (9, "Thoát".into())], false),
+            Ev::Menu => {
+                let mut v = vec![(1, tr!("Cài đặt…", "Settings…").into()), (0, String::new()), (9, tr!("Thoát", "Quit").into())];
+                if let Some(n) = &self.fresh { v.insert(0, (2, trf!("Tải bản {}…", "Get version {}…", n))); }
+                self.show_menu(v, false);
+            }
             Ev::Clock => {
                 self.refresh();
                 if let Some(d) = &self.dock { d.refresh_net(); }
@@ -969,6 +985,7 @@ impl App {
         if bar { let a = self.dock.as_mut().and_then(|d| d.chosen(pick)); return self.dock_action(a); }
         match pick {
             Some(1) => self.open_settings(),
+            Some(2) => unsafe { ShellExecuteW(None, w!("open"), &HSTRING::from(update::PAGE), None, None, SW_SHOWNORMAL); },
             Some(9) => unsafe { PostQuitMessage(0) },
             _ => {}
         }
@@ -1016,11 +1033,13 @@ impl App {
             self.media = self.cfg.music.then(|| Media::start(self.touch, WM_MEDIA));
             self.ui.track = None;
         }
+        let spoken = words::choose(self.cfg.lang);
+        if spoken { self.facts.monitors = monitor_names(); if let Some(w) = &self.settings { w.rename(); } }
         self.load_features();
         self.refresh();
         if !screen(&self.cfg).same(&self.screen) { self.rebuild(false)?; }
         if self.cfg.glass != old.glass { self.glass_changed(); }
-        if self.cfg.dock != old.dock { self.reopen_dock(); }
+        if self.cfg.dock != old.dock || spoken { self.reopen_dock(); }
         self.set_bloom();
         self.check_fullscreen();
         self.sync();
@@ -1038,7 +1057,23 @@ impl App {
         if !self.cfg.levels { self.hud = None; }
         self.ui.show_timer = self.cfg.timer;
         self.load_mail();
+        // Bản thử không ra mạng, trừ khi được bảo.
+        let ask = self.cfg.update && (self.debug.is_none() || std::env::var_os("DW_UPDATE").is_some());
+        if !ask { (self.update, self.fresh) = (None, None); } else if self.update.is_none() { self.update = Some(update::Update::start(self.touch, WM_UPDATE)); }
         if !self.cfg.timer { (self.ui.timer, self.time_up) = (Timer::Off, None); }
+    }
+
+    /// Có bản mới: nói một lần cho mỗi bản, sau đó chỉ còn mục trong menu.
+    fn update_poll(&mut self) {
+        let Some(v) = self.update.as_ref().and_then(|u| u.next()) else { return };
+        let file = self.dir.join("told.txt");
+        if std::fs::read_to_string(&file).is_ok_and(|t| t.trim() == v) { self.fresh = Some(v); return; }
+        // Đang bận chuyện khác thì để lần sau, mục trong menu vẫn có.
+        if !self.opened && self.hud.is_none() && !self.hidden {
+            let _ = std::fs::write(file, &v);
+            self.say("\u{E896}", &trf!("Có bản {}, bấm chuột phải để tải", "Version {} is out, right-click to get it", v), false, 7.0);
+        }
+        self.fresh = Some(v);
     }
 
     fn deadlines(&mut self) {
@@ -1209,7 +1244,7 @@ fn monitor_rect(m: HMONITOR) -> RECT {
 }
 
 fn monitor_names() -> Vec<(String, String)> {
-    let mut v = vec![(String::new(), "Màn hình chính".to_string())];
+    let mut v = vec![(String::new(), tr!("Màn hình chính", "Main display").to_string())];
     v.extend(system::monitors().into_iter().filter(|m| !m.0.is_empty()).map(|m| (m.0, m.1)));
     v
 }
@@ -1238,14 +1273,14 @@ fn preferences() -> (bool, bool) {
 /// (giờ, ngày, pin, có đang cắm điện, số mili giây tới phút kế tiếp)
 fn read_status() -> (String, String, Option<(u8, bool)>, bool, u32) {
     let t = unsafe { GetLocalTime() };
-    let day = ["Chủ Nhật", "Thứ Hai", "Thứ Ba", "Thứ Tư", "Thứ Năm", "Thứ Sáu", "Thứ Bảy"][t.wDayOfWeek as usize % 7];
+    let day = tr!(["Chủ Nhật", "Thứ Hai", "Thứ Ba", "Thứ Tư", "Thứ Năm", "Thứ Sáu", "Thứ Bảy"], ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"])[t.wDayOfWeek as usize % 7];
     let mut ps = SYSTEM_POWER_STATUS::default();
     let known = unsafe { GetSystemPowerStatus(&mut ps).is_ok() };
     let ac = !known || ps.ACLineStatus != 0;
     let has_battery = known && ps.BatteryFlag & 128 == 0 && ps.BatteryLifePercent <= 100;
     (
         format!("{:02}:{:02}", t.wHour, t.wMinute),
-        format!("{day}, {} tháng {}", t.wDay, t.wMonth),
+        if words::english() { format!("{day}, {} {}", notes::MONTHS[t.wMonth as usize % 12], t.wDay) } else { format!("{day}, {} tháng {}", t.wDay, t.wMonth) },
         has_battery.then_some((ps.BatteryLifePercent, ac)),
         ac,
         60_050 - (t.wSecond as u32 * 1000 + t.wMilliseconds as u32).min(59_999),
@@ -1269,17 +1304,22 @@ fn create_view(s: &Screen, show: bool) -> Result<HWND> {
 fn main() {
     let mut args = std::env::args_os().skip(1);
     let first = args.next();
+    words::inherit();
     if first.as_ref().is_some_and(|a| a == "--guard") { return taskbar::guard(args); }
     if first.as_ref().is_some_and(|a| a == "--shell") { return apps::serve(); }
     if first.as_ref().is_some_and(|a| a == "--chat") { return chat::serve(args.next().and_then(|a| a.into_string().ok())); }
-    let debug = first.filter(|a| a == "--debug").and_then(|_| args.next()).map(PathBuf::from);
+    if first.as_ref().is_some_and(|a| a == "--update") { return update::serve(); }
+    let rest = args.next();
+    if let Some(j) = setup::job(first.as_ref(), rest.as_ref()) { return setup::run(j); }
+    let debug = first.filter(|a| a == "--debug").and(rest).map(PathBuf::from);
     // Khi thử nghiệm, cài đặt và nhật ký nằm riêng, không đụng tới của người dùng.
     let dir = debug.clone().unwrap_or_else(config::folder);
     log::start(dir.clone());
+    words::choose(Config::load(&dir).lang);
     if let Err(e) = run(debug, dir) {
         log::line(&format!("Dừng vì lỗi: {e}"));
         unsafe {
-            MessageBoxW(None, &HSTRING::from(format!("DynamicWindows không chạy được.\n\n{e}")), w!("DynamicWindows"), MB_ICONERROR);
+            MessageBoxW(None, &HSTRING::from(trf!("DynamicWindows không chạy được.\n\n{e}", "DynamicWindows couldn't start.\n\n{e}")), w!("DynamicWindows"), MB_ICONERROR);
         }
     }
 }
@@ -1287,7 +1327,7 @@ fn main() {
 fn run(debug: Option<PathBuf>, dir: PathBuf) -> Result<()> {
     unsafe {
         // Chỉ cho một đảo chạy. Mở lần nữa nghĩa là muốn chỉnh gì đó: hiện cài đặt.
-        if debug.is_some() { NAME.set(w!("DynamicWindows.Test")); }
+        if debug.is_some() { NAME.set(TEST_NAME); }
         let lock = if debug.is_some() { w!("DynamicWindowsIsland.Test") } else { w!("DynamicWindowsIsland.One") };
         let _one = CreateMutexW(None, true, lock)?;
         if GetLastError() == ERROR_ALREADY_EXISTS {
@@ -1348,7 +1388,7 @@ fn run(debug: Option<PathBuf>, dir: PathBuf) -> Result<()> {
         let mut app = App {
             share, inbox: None, press_at: (0.0, 0.0),
             dock: None, icons: None, taskbar: None, peek_until: None, menu: None, may_hide: debug.is_none() || std::env::var_os("DW_TASKBAR").is_some(),
-            view, touch, screen, surface, gpu, cfg, dir, settings: None, facts: Facts { monitors: Vec::new(), autostart: false }, tray: Tray::new(touch, WM_TRAY),
+            view, touch, screen, surface, gpu, cfg, dir, settings: None, facts: Facts { monitors: Vec::new(), autostart: false }, tray: Tray::new(touch, WM_TRAY), update: None, fresh: None,
             cap: None, cap_retry: now, ui, media, audio, on_ac, transparency, motion,
             w: Spring::at(IDLE_H), h: Spring::at(IDLE_H), open: Spring::at(0.0), liquid: Spring::at(0.0),
             hide: Spring::at(0.0), kind: Compact::Clock, was: Compact::Clock, fade: Spring::at(1.0), drop: Spring::at(0.0), pull: None, resume_until: None, hud: None, time_up: None,
@@ -1376,6 +1416,7 @@ fn run(debug: Option<PathBuf>, dir: PathBuf) -> Result<()> {
             while let Some(e) = shelf::next_event() { app.drag_event(e); }
             app.share_poll();
             app.mail_poll();
+            app.update_poll();
             while let Some(e) = settings::next_event() { app.settings_event(e)?; }
             while let Some(e) = dock::next_event() { app.dock_event(e); }
             while let Some(e) = launcher::next_event() {

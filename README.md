@@ -4,9 +4,19 @@
 
 Đảo động cho Windows 11, viết bằng Rust, vẽ trực tiếp bằng GPU.
 
-## Chạy
+*A liquid glass Dynamic Island and dock for Windows 11, written in Rust. The interface is available in English and Vietnamese.*
 
-    cargo run --release
+## Cài đặt
+
+Tải `DynamicWindows-Setup.exe` ở [trang phát hành](https://github.com/HungBB-1808/DynamicWindow/releases/latest) rồi mở nó. Chương trình được cài vào `%LOCALAPPDATA%\Programs\DynamicWindows`, chỉ cho tài khoản của bạn nên không cần quyền quản trị. Cập nhật thì mở file cài mới. Gỡ trong phần **Ứng dụng đã cài đặt** của Windows; lúc gỡ có ô chọn xoá luôn cài đặt và nhật ký.
+
+File cài chưa được ký số nên Windows SmartScreen có thể cảnh báo, và Smart App Control nếu đang bật sẽ chặn. `SHA256SUMS.txt` đi kèm để đối chiếu file tải về.
+
+Cần Windows 11, hoặc Windows 10 bản 2004 trở lên (chưa thử kỹ trên Windows 10).
+
+Tự build: `cargo run --release`, cần Rust bản `x86_64-pc-windows-gnu` và MinGW-w64.
+
+## Sử dụng
 
 - Rê chuột: đảo phồng nhẹ. Bấm: mở rộng. Rời chuột 0,65 giây hoặc bấm lần nữa: thu lại.
 - Lăn chuột trên đảo: chỉnh âm lượng.
@@ -14,11 +24,16 @@
 - Bấm chuột phải vào đảo hoặc biểu tượng ở khay hệ thống: mở cài đặt, thoát.
 - Mở chương trình lần nữa khi nó đang chạy: hiện cửa sổ cài đặt.
 
-## Cài đặt
+## Tuỳ chỉnh
 
-Thanh ứng dụng, kiểu kính, kích thước, vị trí, khoảng cách tới mép trên, màn hình hiển thị, bật tắt từng tính năng và tự chạy cùng Windows. Thay đổi có hiệu lực ngay.
+Ngôn ngữ (Tiếng Việt, English), thanh ứng dụng, kiểu kính, kích thước, vị trí, khoảng cách tới mép trên, màn hình hiển thị, bật tắt từng tính năng và tự chạy cùng Windows. Thay đổi có hiệu lực ngay.
 
-Cài đặt và nhật ký lỗi nằm ở `%APPDATA%\DynamicWindows`. Nhật ký (`log.txt`) chỉ ghi sự cố, phiên bản Windows, tên card đồ hoạ và cỡ hiển thị; không ghi tên bài hát hay việc bạn đang làm. Chương trình không gửi gì qua mạng; riêng ô tìm ứng dụng, khi không có kết quả và bạn nhấn Enter, sẽ mở trình duyệt để tìm trên Google.
+Cài đặt và nhật ký lỗi nằm ở `%APPDATA%\DynamicWindows`. Nhật ký (`log.txt`) chỉ ghi sự cố, phiên bản Windows, tên card đồ hoạ và cỡ hiển thị; không ghi tên bài hát hay việc bạn đang làm.
+
+Chương trình không gửi gì của bạn qua mạng. Nó chỉ ra mạng trong hai việc:
+
+- mỗi ngày một lần hỏi GitHub số của bản mới nhất, và báo trên đảo nếu có; nó không tự tải hay tự cài. Tắt được ở mục **Báo khi có bản mới**.
+- ô tìm ứng dụng, khi không có kết quả và bạn nhấn Enter, mở trình duyệt để tìm trên Google.
 
 ## Tính năng
 
@@ -117,6 +132,9 @@ Tắt "Transparency effects" hoặc "Animation effects" trong Cài đặt Window
 | `src/bloom.rs` | Cửa sổ chảy ra và về biểu tượng |
 | `src/menu.rs` | Menu chuột phải |
 | `src/own.rs` | Cửa sổ Messenger riêng, vô hình |
+| `src/words.rs` | Tiếng Việt và tiếng Anh |
+| `src/setup.rs` | Cài và gỡ (`--install`, `--uninstall`, thêm `--quiet` để không hỏi) |
+| `src/update.rs` | Hỏi GitHub xem có bản mới (tiến trình phụ `--update`) |
 | `src/helper.rs` | Tiến trình phụ dùng chung |
 | `src/taskbar.rs` | Cất và trả taskbar của Windows (tiến trình canh gác `--guard`) |
 | `src/capture.rs`, `src/glass.rs` | Chụp nền cho kính lỏng, dùng chung cho mọi mặt kính |
@@ -125,12 +143,14 @@ Tắt "Transparency effects" hoặc "Animation effects" trong Cài đặt Window
 
 `--debug <thư mục>` chạy một bản thử riêng: cài đặt, nhật ký và nhịp khung hình (`frames.txt`) nằm trong thư mục đó.
 
-Bản thử không đụng tới taskbar thật, trừ khi đặt biến môi trường `DW_TASKBAR`. `DW_TRAY=1` bật khay phần mềm chạy ngầm và `DW_BLOOM=1` bật hiệu ứng mở cửa sổ, `DW_KEYS=1` cho đón Windows + phím cách, `DW_ICON=1` cho báo Windows đọc lại biểu tượng sau khi file chạy đổi.
+Bản thử không đụng tới taskbar thật, trừ khi đặt biến môi trường `DW_TASKBAR`. `DW_TRAY=1` bật khay phần mềm chạy ngầm và `DW_BLOOM=1` bật hiệu ứng mở cửa sổ, `DW_KEYS=1` cho đón Windows + phím cách, `DW_ICON=1` cho báo Windows đọc lại biểu tượng sau khi file chạy đổi. `DW_UPDATE=<cổng>/<đường dẫn>` hỏi bản mới từ một máy chủ giả trên máy này. `DW_SETUP=<thư mục>` cài thử vào thư mục đó.
+
+`.github/workflows/build.yml` build và chạy kiểm thử mỗi lần đẩy mã. Đẩy nhãn `v` cộng với số bản trong `Cargo.toml` (ví dụ `v0.1.0`) thì nó tạo thêm một bản phát hành nháp, chờ bấm Publish.
 
 `assets/icon.ps1` dựng `icon.ico` từ `logo.png`.
 
 ## Giấy phép
 
-[MIT](LICENSE)
+[MIT](LICENSE). Giấy phép của các thư viện đi kèm nằm trong [THIRD-PARTY.txt](THIRD-PARTY.txt).
 
 Tên và logo Messenger, Facebook, Gmail, Zalo thuộc về chủ sở hữu của chúng, chỉ dùng để chỉ đúng ứng dụng đó. Dự án này không liên kết với các công ty ấy. Nét vẽ logo Messenger và Facebook lấy từ [Simple Icons](https://github.com/simple-icons/simple-icons).

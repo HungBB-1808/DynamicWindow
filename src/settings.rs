@@ -3,6 +3,7 @@ use crate::config::{Align, Config, Dock, Glass, MAX_GAP, SIZES};
 use crate::gpu::{Font, Gpu, Painter, Surface};
 use crate::spring::Spring;
 use crate::ui::R;
+use crate::words::Lang;
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::time::Instant;
@@ -17,7 +18,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 const W: f32 = 780.0;
-const H: f32 = 666.0;
+const H: f32 = 714.0;
 const EDGE: f32 = 24.0;
 const COL: f32 = (W - EDGE * 2.0 - 16.0) / 2.0;
 const ROW: f32 = 48.0;
@@ -54,11 +55,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
-pub enum Item { Glass, Dock, Size, Align, Gap, Monitor, Music, Levels, Timer, Battery, Mail, Peek, Fullscreen, Droplet, Autostart, Log, Bloom, Turn, Save, Files, Reset }
+pub enum Item { Glass, Dock, Size, Align, Gap, Monitor, Music, Levels, Timer, Battery, Mail, Peek, Fullscreen, Droplet, Autostart, Log, Bloom, Turn, Save, Files, Lang, Update, Reset }
 
 #[derive(Clone, PartialEq, Debug)]
 enum Kind {
-    Choice(&'static [&'static str], usize),
+    Choice(Vec<&'static str>, usize),
     Toggle(bool),
     /// Giá trị giữa hai nút lùi và tới.
     Step(String),
@@ -83,34 +84,36 @@ fn rows(c: &Config, f: &Facts) -> Vec<Row> {
     let glass = match c.glass { Glass::Auto => 0, Glass::Liquid => 1, Glass::Frosted => 2 };
     let align = match c.align { Align::Left => 0, Align::Center => 1, Align::Right => 2 };
     let size = SIZES.iter().position(|s| *s == c.size).unwrap_or(1);
-    let monitor = f.monitors.iter().find(|m| m.0 == c.monitor).map_or("Đang không kết nối", |m| m.1.as_str());
+    let monitor = f.monitors.iter().find(|m| m.0 == c.monitor).map_or(tr!("Đang không kết nối", "Not connected"), |m| m.1.as_str());
     let dock = match c.dock { Dock::Off => 0, Dock::Show => 1, Dock::Hide => 2 };
     let left = [
-        (Item::Dock, "Thanh ứng dụng", Choice(&["Tắt", "Luôn hiện", "Tự ẩn"], dock)),
-        (Item::Glass, "Kiểu kính", Choice(&["Tự động", "Lỏng", "Mờ"], glass)),
-        (Item::Size, "Kích thước", Choice(&["Nhỏ", "Vừa", "Lớn", "Rất lớn"], size)),
-        (Item::Align, "Vị trí", Choice(&["Trái", "Giữa", "Phải"], align)),
-        (Item::Gap, "Cách mép trên", Step(format!("{}", c.gap))),
-        (Item::Monitor, "Màn hình", Step(monitor.into())),
-        (Item::Peek, "Tự đọc nội dung tin Messenger", Toggle(c.peek)),
+        (Item::Dock, tr!("Thanh ứng dụng", "Dock"), Choice(vec![tr!("Tắt", "Off"), tr!("Luôn hiện", "Always on"), tr!("Tự ẩn", "Auto-hide")], dock)),
+        (Item::Glass, tr!("Kiểu kính", "Glass"), Choice(vec![tr!("Tự động", "Auto"), tr!("Lỏng", "Liquid"), tr!("Mờ", "Frosted")], glass)),
+        (Item::Size, tr!("Kích thước", "Size"), Choice(vec![tr!("Nhỏ", "Small"), tr!("Vừa", "Medium"), tr!("Lớn", "Large"), tr!("Rất lớn", "Largest")], size)),
+        (Item::Align, tr!("Vị trí", "Position"), Choice(vec![tr!("Trái", "Left"), tr!("Giữa", "Center"), tr!("Phải", "Right")], align)),
+        (Item::Gap, tr!("Cách mép trên", "Top margin"), Step(format!("{}", c.gap))),
+        (Item::Monitor, tr!("Màn hình", "Display"), Step(monitor.into())),
+        (Item::Peek, tr!("Tự đọc nội dung tin Messenger", "Read Messenger messages automatically"), Toggle(c.peek)),
     ];
     let right = [
-        (Item::Music, "Nhạc đang phát", Toggle(c.music)),
-        (Item::Levels, "Âm lượng và độ sáng", Toggle(c.levels)),
-        (Item::Timer, "Hẹn giờ", Toggle(c.timer)),
-        (Item::Battery, "Pin", Toggle(c.battery)),
-        (Item::Mail, "Tin nhắn đến", Toggle(c.mail)),
-        (Item::Fullscreen, "Tự ẩn khi có ứng dụng toàn màn hình", Toggle(c.fullscreen)),
-        (Item::Droplet, "Kéo đảo lên thành giọt nước", Toggle(c.droplet)),
+        (Item::Music, tr!("Nhạc đang phát", "Now playing"), Toggle(c.music)),
+        (Item::Levels, tr!("Âm lượng và độ sáng", "Volume and brightness"), Toggle(c.levels)),
+        (Item::Timer, tr!("Hẹn giờ", "Timer"), Toggle(c.timer)),
+        (Item::Battery, tr!("Pin", "Battery"), Toggle(c.battery)),
+        (Item::Mail, tr!("Tin nhắn đến", "Incoming messages"), Toggle(c.mail)),
+        (Item::Fullscreen, tr!("Tự ẩn khi có ứng dụng toàn màn hình", "Hide for full-screen apps"), Toggle(c.fullscreen)),
+        (Item::Droplet, tr!("Kéo đảo lên thành giọt nước", "Drag up to shrink to a droplet"), Toggle(c.droplet)),
     ];
     let folder = |p: &str, usual: &str| Folder(if p.is_empty() { usual.into() } else { short(p) }, !p.is_empty());
     let system = [
-        (Item::Autostart, "Tự chạy cùng Windows", Toggle(f.autostart)),
-        (Item::Log, "Nhật ký lỗi", Button("Mở thư mục")),
-        (Item::Bloom, "Cửa sổ bung ra từ biểu tượng", Toggle(c.bloom)),
-        (Item::Turn, "Win + cách qua mọi ngôn ngữ", Toggle(c.turn)),
-        (Item::Save, "Lưu ảnh vào", folder(&c.save_to, "Ảnh (mặc định)")),
-        (Item::Files, "Lưu file vào", folder(&c.save_files, "Tải xuống (mặc định)")),
+        (Item::Autostart, tr!("Tự chạy cùng Windows", "Start with Windows"), Toggle(f.autostart)),
+        (Item::Log, tr!("Nhật ký lỗi", "Error log"), Button(tr!("Mở thư mục", "Open folder"))),
+        (Item::Bloom, tr!("Cửa sổ bung ra từ biểu tượng", "Windows open from their icons"), Toggle(c.bloom)),
+        (Item::Turn, tr!("Win + cách qua mọi ngôn ngữ", "Win + Space through all languages"), Toggle(c.turn)),
+        (Item::Save, tr!("Lưu ảnh vào", "Save images to"), folder(&c.save_to, tr!("Ảnh (mặc định)", "Pictures (default)"))),
+        (Item::Files, tr!("Lưu file vào", "Save files to"), folder(&c.save_files, tr!("Tải xuống (mặc định)", "Downloads (default)"))),
+        (Item::Lang, tr!("Ngôn ngữ", "Language"), Choice(vec![tr!("Tự động", "Auto"), "Tiếng Việt", "English"], match c.lang { Lang::Auto => 0, Lang::Vi => 1, Lang::En => 2 })),
+        (Item::Update, tr!("Báo khi có bản mới", "Tell me about updates"), Toggle(c.update)),
     ];
     let row = |x: f32, y: f32| move |(i, (item, label, kind)): (usize, (Item, &'static str, Kind))|
         Row { item, label, kind, r: R { x, y: y + i as f32 * ROW, w: COL, h: ROW } };
@@ -119,9 +122,11 @@ fn rows(c: &Config, f: &Facts) -> Vec<Row> {
     for (i, (item, label, kind)) in system.into_iter().enumerate() {
         v.push(Row { item, label, kind, r: R { x: EDGE + (i % 2) as f32 * (COL + 16.0), y: SYSTEM + HEAD + (i / 2) as f32 * ROW, w: COL, h: ROW } });
     }
-    v.push(Row { item: Item::Reset, label: "", kind: Button("Đặt lại mặc định"), r: R { x: W - EDGE - 170.0, y: H - 50.0, w: 170.0, h: 40.0 } });
+    v.push(Row { item: Item::Reset, label: "", kind: Button(tr!("Đặt lại mặc định", "Reset to defaults")), r: R { x: W - EDGE - 170.0, y: H - 50.0, w: 170.0, h: 40.0 } });
     v
 }
+
+fn title() -> windows::core::HSTRING { tr!("Cài đặt DynamicWindows", "DynamicWindows Settings").into() }
 
 /// Đường dẫn dài thì chỉ giữ ổ đĩa và thư mục cuối.
 fn short(p: &str) -> String {
@@ -180,6 +185,8 @@ fn act(item: Item, part: usize, c: &Config, f: &Facts) -> Option<Action> {
         Item::Autostart => return Some(Action::Autostart(!f.autostart)),
         Item::Bloom => n.bloom ^= true,
         Item::Turn => n.turn ^= true,
+        Item::Lang => n.lang = [Lang::Auto, Lang::Vi, Lang::En][part],
+        Item::Update => n.update ^= true,
         Item::Save | Item::Files if part == 0 => return Some(Action::PickFolder { files: item == Item::Files }),
         Item::Save => n.save_to.clear(),
         Item::Files => n.save_files.clear(),
@@ -233,7 +240,7 @@ impl Window {
             let mut r = RECT { left: 0, top: 0, right: cw, bottom: ch };
             AdjustWindowRectExForDpi(&mut r, STYLE, false, WS_EX_NOREDIRECTIONBITMAP, dpi)?;
             let (w, h) = (r.right - r.left, r.bottom - r.top);
-            let hwnd = CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP, w!("DynamicWindowsSettings"), w!("Cài đặt DynamicWindows"), STYLE,
+            let hwnd = CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP, w!("DynamicWindowsSettings"), &title(), STYLE,
                 a.left + (a.right - a.left - w) / 2, a.top + (a.bottom - a.top - h) / 2, w, h, None, None, Some(inst), None)?;
             let mut s = Self { hwnd, surface: None, scale, dark, hot: None, focus: None, slide: Vec::new(), dirty: true, animating: false, last: Instant::now() };
             s.set_theme(dark);
@@ -241,6 +248,9 @@ impl Window {
             Ok(s)
         }
     }
+
+    /// Đổi thứ tiếng trên thanh tiêu đề.
+    pub fn rename(&self) { unsafe { let _ = SetWindowTextW(self.hwnd, &title()); } }
 
     pub fn set_theme(&mut self, dark: bool) {
         self.dark = dark;
@@ -347,7 +357,7 @@ impl Window {
 
     fn paint(&self, g: &Painter, p: &Palette, rows: &[Row]) {
         g.from_left();
-        for (x, y, n, title) in [(EDGE, TOP, 7.0, "Giao diện"), (EDGE + COL + 16.0, TOP, 7.0, "Hiện trên đảo"), (EDGE, SYSTEM, 3.0, "Hệ thống"), (EDGE + COL + 16.0, SYSTEM, 3.0, "")] {
+        for (x, y, n, title) in [(EDGE, TOP, 7.0, tr!("Giao diện", "Appearance")), (EDGE + COL + 16.0, TOP, 7.0, tr!("Hiện trên đảo", "Shown on the island")), (EDGE, SYSTEM, 4.0, tr!("Hệ thống", "System")), (EDGE + COL + 16.0, SYSTEM, 4.0, "")] {
             g.text(title, Font::BodyBold, R { x: x + 4.0, y, w: COL, h: HEAD - 4.0 }, p.text, 0.95);
             g.rrect(R { x, y: y + HEAD, w: COL, h: n * ROW }, 10.0, p.card.0, p.card.1);
         }

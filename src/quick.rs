@@ -2,6 +2,7 @@
 //! Các trang nằm chung một tấm kính, đổi trang thì tấm kính tự co giãn.
 //! Hỏi và đổi trạng thái sóng có thể mất cả giây nên làm ở một luồng riêng; luồng đó ngủ, chỉ
 //! thức khi có lệnh hoặc khi Windows báo mạng hay Bluetooth vừa đổi.
+use crate::words::english;
 use crate::blue::{self, Blue};
 use crate::apps::Icon;
 use crate::dock::Pic;
@@ -53,11 +54,11 @@ impl Status {
     fn note(&self, w: Wave) -> String {
         let on = match w { Wave::Wifi => self.wifi, Wave::Bluetooth => self.bluetooth };
         match (on, w) {
-            (None, Wave::Wifi) if self.net == Net::Wired => "Mạng dây".into(),
-            (None, _) => "Không có".into(),
-            (Some(false), _) => "Đang tắt".into(),
-            (_, Wave::Wifi) => match &self.net { Net::Wifi(n, _) => n.clone(), Net::Wired => "Đang dùng mạng dây".into(), Net::None => "Chưa kết nối".into() },
-            (_, Wave::Bluetooth) => match self.devices.len() { 0 => "Đang bật".into(), 1 => self.devices[0].clone(), n => format!("{n} thiết bị") },
+            (None, Wave::Wifi) if self.net == Net::Wired => tr!("Mạng dây", "Wired").into(),
+            (None, _) => tr!("Không có", "None").into(),
+            (Some(false), _) => tr!("Đang tắt", "Off").into(),
+            (_, Wave::Wifi) => match &self.net { Net::Wifi(n, _) => n.clone(), Net::Wired => tr!("Đang dùng mạng dây", "Using a wired network").into(), Net::None => tr!("Chưa kết nối", "Not connected").into() },
+            (_, Wave::Bluetooth) => match self.devices.len() { 0 => tr!("Đang bật", "On").into(), 1 => self.devices[0].clone(), n => trf!("{n} thiết bị", "{n} devices") },
         }
     }
 }
@@ -131,7 +132,7 @@ fn work(hwnd: isize, msg: u32, own: Sender<Ask>, asked: Receiver<Ask>, tell: Sen
             });
             if !matches!(r, Ok(RadioAccessStatus::Allowed)) {
                 log::line(&format!("Windows không cho đổi {w:?}: {r:?}"));
-                if !send(Err(format!("Windows không cho {} {}", if on { "bật" } else { "tắt" }, if w == Wave::Wifi { "Wi-Fi" } else { "Bluetooth" }))) { break; }
+                if !send(Err(trf!("Windows không cho {} {}", "Windows won't {} {}", if on { tr!("bật", "turn on") } else { tr!("tắt", "turn off") }, if w == Wave::Wifi { "Wi-Fi" } else { "Bluetooth" }))) { break; }
             }
         }
         let deep = match a { Ask::Read(d) => d, Ask::Set(..) => 1 };
@@ -373,7 +374,7 @@ impl Panel {
             // Bảng đổi ngôn ngữ chỉ để nhìn: chuột đi xuyên qua, và người dùng vẫn gõ tiếp ở chỗ cũ.
             let quiet = page == Page::Switch;
             let ex = if quiet { WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TRANSPARENT } else { WINDOW_EX_STYLE(0) };
-            let hwnd = CreateWindowExW(ex | WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOPMOST | WS_EX_TOOLWINDOW, w!("DynamicWindowsQuick"), w!("Điều khiển nhanh"), WS_POPUP,
+            let hwnd = CreateWindowExW(ex | WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOPMOST | WS_EX_TOOLWINDOW, w!("DynamicWindowsQuick"), &windows::core::HSTRING::from(tr!("Điều khiển nhanh", "Quick controls")), WS_POPUP,
                 left, top, cw, ch, None, None, Some(inst), None)?;
             let _ = ShowWindow(hwnd, if quiet { SW_SHOWNOACTIVATE } else { SW_SHOW });
             if !quiet { let _ = SetForegroundWindow(hwnd); let _ = SetFocus(Some(hwnd)); }
@@ -494,28 +495,28 @@ impl Panel {
             Page::Home => {}
             Page::Wifi => {
                 if let Some(f) = self.fault.as_ref().or(self.spots.fault.as_ref()) { add(Line::Fault(f.clone()), 34.0); }
-                if self.status.wifi == Some(false) { add(Line::Say("Wi-Fi đang tắt".into()), 60.0); }
-                else if self.spots.denied { add(Line::Say("Windows cần quyền Vị trí thì mới cho xem các mạng quanh đây".into()), 60.0); add(Line::Allow, 46.0); }
-                else if self.spots.spots.is_empty() && self.spots.fault.is_none() { add(Line::Say(if self.spots.looking { "Đang tìm các mạng…" } else { "Không thấy mạng nào quanh đây" }.into()), 60.0); }
+                if self.status.wifi == Some(false) { add(Line::Say(tr!("Wi-Fi đang tắt", "Wi-Fi is off").into()), 60.0); }
+                else if self.spots.denied { add(Line::Say(tr!("Windows cần quyền Vị trí thì mới cho xem các mạng quanh đây", "Windows needs Location access to show nearby networks").into()), 60.0); add(Line::Allow, 46.0); }
+                else if self.spots.spots.is_empty() && self.spots.fault.is_none() { add(Line::Say(if self.spots.looking { tr!("Đang tìm các mạng…", "Looking for networks…") } else { tr!("Không thấy mạng nào quanh đây", "No networks nearby") }.into()), 60.0); }
                 else { for i in 0..self.spots.spots.len() { add(Line::Spot(i), ROW + if self.more(i).is_some() { MORE } else { 0.0 }); } }
             }
             Page::Blue => {
                 if let Some(f) = self.fault.as_ref().or(self.gears.fault.as_ref()) { add(Line::Fault(f.clone()), 34.0); }
                 if self.gears.pin.is_some() { add(Line::Pin, 96.0); }
-                if self.status.bluetooth == Some(false) { add(Line::Say("Bluetooth đang tắt".into()), 60.0); return v; }
-                if self.gears.mine.is_empty() && !self.gears.seeking { add(Line::Say(if self.gears.looking { "Đang đọc các thiết bị…" } else { "Chưa ghép thiết bị nào" }.into()), 60.0); }
+                if self.status.bluetooth == Some(false) { add(Line::Say(tr!("Bluetooth đang tắt", "Bluetooth is off").into()), 60.0); return v; }
+                if self.gears.mine.is_empty() && !self.gears.seeking { add(Line::Say(if self.gears.looking { tr!("Đang đọc các thiết bị…", "Reading devices…") } else { tr!("Chưa ghép thiết bị nào", "No paired devices") }.into()), 60.0); }
                 for i in 0..self.gears.mine.len() { add(Line::Gear(i), ROW); }
-                if self.gears.seeking { add(Line::Title(if self.gears.near.is_empty() { "Đang tìm. Hãy bật chế độ ghép đôi trên thiết bị" } else { "Ở gần đây" }), 32.0); }
+                if self.gears.seeking { add(Line::Title(if self.gears.near.is_empty() { tr!("Đang tìm. Hãy bật chế độ ghép đôi trên thiết bị", "Searching. Turn on pairing mode on the device") } else { tr!("Ở gần đây", "Nearby") }), 32.0); }
                 for i in 0..self.gears.near.len() { add(Line::Near(i), ROW); }
             }
             Page::Lang | Page::Switch => for i in 0..self.tongues.len() { add(Line::Tongue(i), ROW); },
             Page::Tray => {
-                if self.icons.is_empty() { add(Line::Say("Không có ứng dụng nào chạy ngầm".into()), CELL); }
+                if self.icons.is_empty() { add(Line::Say(tr!("Không có ứng dụng nào chạy ngầm", "No apps running in the background").into()), CELL); }
                 for i in 0..self.icons.len().div_ceil(across(self.icons.len())) { add(Line::Icons(i), CELL); }
             }
             Page::Bell => {
-                if self.bell.denied { add(Line::Say("Windows chưa cho đọc thông báo".into()), 48.0); add(Line::Allow, 46.0); }
-                else if self.bell.notes.is_empty() { add(Line::Say(if self.bell.looking { "Đang đọc thông báo…" } else { "Không có thông báo nào" }.into()), 60.0); }
+                if self.bell.denied { add(Line::Say(tr!("Windows chưa cho đọc thông báo", "Windows hasn't allowed reading notifications").into()), 48.0); add(Line::Allow, 46.0); }
+                else if self.bell.notes.is_empty() { add(Line::Say(if self.bell.looking { tr!("Đang đọc thông báo…", "Reading notifications…") } else { tr!("Không có thông báo nào", "No notifications") }.into()), 60.0); }
                 for (i, n) in self.bell.notes.iter().enumerate() {
                     let lines = self.words.get(&n.id).map_or(1, |w| w.len());
                     add(Line::Note(i), 52.0 + 17.0 * lines as f32);
@@ -774,7 +775,7 @@ impl Panel {
         match self.more(i)? {
             More::Windows => return Some(Act::Open("ms-settings:network-wifi".into())),
             More::Leave => { if let Some(w) = &self.wifi { w.leave(); } self.pick = None; }
-            More::Key if !wifi::good_key(&self.key) => self.fault = Some("Mật khẩu Wi-Fi phải có ít nhất 8 ký tự".into()),
+            More::Key if !wifi::good_key(&self.key) => self.fault = Some(tr!("Mật khẩu Wi-Fi phải có ít nhất 8 ký tự", "Wi-Fi passwords have at least 8 characters").into()),
             More::Key => if self.spots.joining.is_none() { if let Some(w) = &self.wifi { w.join(&self.spots.spots[i].name, Some(self.key.clone())); } },
         }
         None
@@ -851,7 +852,7 @@ impl Panel {
                     g.text("\u{E76C}", Font::IconTiny, r, WHITE, 0.75 * a);
                 }
                 Hit::Cast | Hit::Shot | Hit::Tray | Hit::Settings => {
-                    let (icon, name) = match h { Hit::Cast => ("\u{EBC6}", "Chiếu hình"), Hit::Shot => ("\u{E722}", "Chụp hình"), Hit::Tray => ("\u{E90E}", "Taskbar gốc"), _ => ("\u{E713}", "Cài đặt") };
+                    let (icon, name) = match h { Hit::Cast => ("\u{EBC6}", tr!("Chiếu hình", "Cast")), Hit::Shot => ("\u{E722}", tr!("Chụp hình", "Screenshot")), Hit::Tray => ("\u{E90E}", tr!("Taskbar gốc", "Taskbar")), _ => ("\u{E713}", tr!("Cài đặt", "Settings")) };
                     g.rrect(r, 18.0, WHITE, (0.12 + lift) * a);
                     g.text(icon, Font::Icon, R { y: r.y + 8.0, h: 26.0, ..r }, WHITE, a);
                     g.text(name, Font::Tiny, R { x: r.x + 2.0, w: r.w - 4.0, y: r.y + 38.0, h: 17.0 }, WHITE, 0.8 * a);
@@ -894,7 +895,7 @@ impl Panel {
     fn paint_list(&self, g: &Painter, pics: &HashMap<String, Pic>, a: f32) {
         let hits = self.targets();
         let spot = |h: Hit| hits.iter().find(|t| t.0 == h).map(|t| t.1);
-        let name = match self.page { Page::Wifi => "Wi-Fi", Page::Blue => "Bluetooth", Page::Lang => "Ngôn ngữ gõ", Page::Tray | Page::Switch => "", _ => "Thông báo" };
+        let name = match self.page { Page::Wifi => "Wi-Fi", Page::Blue => "Bluetooth", Page::Lang => tr!("Ngôn ngữ gõ", "Input language"), Page::Tray | Page::Switch => "", _ => tr!("Thông báo", "Notifications") };
         let x = if let Some(r) = spot(Hit::Back) {
             g.rrect(r.inset(2.0), 16.0, WHITE, (0.10 + self.lift(Hit::Back)) * a);
             g.text("\u{E72B}", Font::IconTiny, r, WHITE, 0.9 * a);
@@ -911,7 +912,7 @@ impl Panel {
             if self.lift(Hit::More) > 0.0 { g.rrect(r, 16.0, WHITE, self.lift(Hit::More) * 1.8 * a); }
             g.text("\u{E713}", Font::IconSmall, r, WHITE, 0.7 * a);
         }
-        if let Some(r) = spot(Hit::Clear) { self.button(g, Hit::Clear, r, "Xoá hết", false, a); }
+        if let Some(r) = spot(Hit::Clear) { self.button(g, Hit::Clear, r, tr!("Xoá hết", "Clear all"), false, a); }
 
         let l = self.list();
         g.clipped(l, || for (line, y, h) in self.lines() {
@@ -925,7 +926,7 @@ impl Panel {
             let t = l.h * l.h / (l.h + reach);
             g.rrect(R { x: self.w.x - if self.bare() { 6.0 } else { 9.0 }, y: l.y + (l.h - t) * (self.scroll.x / reach).clamp(0.0, 1.0), w: 3.0, h: t }, 1.5, WHITE, 0.30 * a);
         }
-        if let Some(r) = spot(Hit::Seek) { self.button(g, Hit::Seek, r, if self.gears.seeking { "Dừng tìm" } else { "Tìm thiết bị mới" }, false, a); }
+        if let Some(r) = spot(Hit::Seek) { self.button(g, Hit::Seek, r, if self.gears.seeking { tr!("Dừng tìm", "Stop searching") } else { tr!("Tìm thiết bị mới", "Find new devices") }, false, a); }
         if self.page == Page::Bell { self.paint_month(g, l.y + l.h + GAP, a); }
         if self.page == Page::Tray { self.paint_name(g, a); }
     }
@@ -966,33 +967,33 @@ impl Panel {
             }
             Line::Title(t) => g.text(t, Font::Tag, R { x: r.x + 8.0, y: r.y + 8.0, w: r.w - 16.0, h: 20.0 }, WHITE, 0.62 * a),
             Line::Fault(t) => { g.rrect(R { h: 28.0, ..r }, 12.0, RED, 0.18 * a); g.text(&t, Font::Mid, R { x: r.x + 8.0, w: r.w - 16.0, h: 28.0, ..r }, WHITE, a); }
-            Line::Allow => self.button(g, Hit::Allow, R { x: r.x + 60.0, w: r.w - 120.0, h: 36.0, ..r }, "Mở phần cho phép", true, a),
+            Line::Allow => self.button(g, Hit::Allow, R { x: r.x + 60.0, w: r.w - 120.0, h: 36.0, ..r }, tr!("Mở phần cho phép", "Open permissions"), true, a),
             Line::Pin => {
                 g.rrect(R { h: r.h - 6.0, ..r }, 16.0, WHITE, 0.12 * a);
-                g.text(&format!("Trên thiết bị có hiện mã {} không?", self.gears.pin.as_deref().unwrap_or("")), Font::Chip, R { x: r.x + 10.0, y: r.y + 14.0, w: r.w - 20.0, h: 24.0 }, WHITE, a);
+                g.text(&trf!("Trên thiết bị có hiện mã {} không?", "Does the device show the code {}?", self.gears.pin.as_deref().unwrap_or("")), Font::Chip, R { x: r.x + 10.0, y: r.y + 14.0, w: r.w - 20.0, h: 24.0 }, WHITE, a);
                 let b = R { x: r.x + 10.0, y: r.y + 52.0, w: (r.w - 30.0) / 2.0, h: 34.0 };
-                self.button(g, Hit::No, b, "Không", false, a);
-                self.button(g, Hit::Yes, R { x: b.x + b.w + 10.0, ..b }, "Đúng, ghép", true, a);
+                self.button(g, Hit::No, b, tr!("Không", "No"), false, a);
+                self.button(g, Hit::Yes, R { x: b.x + b.w + 10.0, ..b }, tr!("Đúng, ghép", "Yes, pair"), true, a);
             }
             Line::Spot(i) => {
                 let s = &self.spots.spots[i];
                 let icon = match s.bars { 0 | 1 => "\u{E872}", 2 => "\u{E873}", 3 => "\u{E874}", _ => "\u{E701}" };
-                let note = if self.spots.joining.as_ref() == Some(&s.name) { "Đang nối…" } else if s.on { "Đã kết nối" }
-                    else if self.spots.stuck.as_ref() == Some(&s.name) { "Cần nhập lại mật khẩu" } else if s.saved { "Đã lưu" }
-                    else { match s.lock { Lock::Open => "Không có mật khẩu", Lock::Password => "Cần mật khẩu", Lock::Other => "Cần tài khoản" } };
+                let note = if self.spots.joining.as_ref() == Some(&s.name) { tr!("Đang nối…", "Connecting…") } else if s.on { tr!("Đã kết nối", "Connected") }
+                    else if self.spots.stuck.as_ref() == Some(&s.name) { tr!("Cần nhập lại mật khẩu", "Password needed again") } else if s.saved { tr!("Đã lưu", "Saved") }
+                    else { match s.lock { Lock::Open => tr!("Không có mật khẩu", "Open network"), Lock::Password => tr!("Cần mật khẩu", "Password needed"), Lock::Other => tr!("Cần tài khoản", "Account needed") } };
                 if self.more(i).is_some() { g.rrect(R { y: r.y + 1.0, h: r.h - 2.0, ..r }, 16.0, WHITE, 0.08 * a); }
                 self.paint_row(g, Hit::Row(i), r, icon, s.on, &s.name, note, a);
                 if s.lock != Lock::Open { g.text("\u{E72E}", Font::IconTiny, R { x: r.x + r.w - 34.0, y: r.y, w: 24.0, h: ROW }, WHITE, 0.6 * a); }
                 let b = R { x: r.x + 8.0, y: r.y + ROW, w: r.w - 16.0, h: 34.0 };
                 match self.more(i) {
-                    Some(More::Leave) => self.button(g, Hit::Go, b, "Ngắt kết nối", false, a),
-                    Some(More::Windows) => self.button(g, Hit::Go, b, "Nối trong Cài đặt Windows", false, a),
+                    Some(More::Leave) => self.button(g, Hit::Go, b, tr!("Ngắt kết nối", "Disconnect"), false, a),
+                    Some(More::Windows) => self.button(g, Hit::Go, b, tr!("Nối trong Cài đặt Windows", "Connect in Windows Settings"), false, a),
                     Some(More::Key) => {
                         let f = R { w: b.w - 82.0, ..b };
                         g.rrect(f, 17.0, WHITE, 0.14 * a);
                         let shown = if self.plain { self.key.clone() } else { "•".repeat(self.key.chars().count()) };
                         let line = R { x: f.x + 14.0, w: f.w - 50.0, ..f };
-                        if self.key.is_empty() { g.text("Mật khẩu", Font::Body, line, WHITE, 0.5 * a); }
+                        if self.key.is_empty() { g.text(tr!("Mật khẩu", "Password"), Font::Body, line, WHITE, 0.5 * a); }
                         // Dài quá thì đẩy sang trái để luôn thấy phần đang gõ.
                         let long = g.measure(&shown, Font::Body);
                         let push = (long - line.w).max(0.0);
@@ -1000,7 +1001,7 @@ impl Panel {
                         g.rrect(R { x: line.x + long - push + 1.0, y: f.y + 9.0, w: 1.4, h: 16.0 }, 0.7, WHITE, 0.85 * a);
                         g.text(if self.plain { "\u{ED1A}" } else { "\u{E7B3}" }, Font::IconSmall, R { x: f.x + f.w - 36.0, w: 32.0, ..f }, WHITE, (0.65 + self.lift(Hit::Eye) * 3.0).min(1.0) * a);
                         let busy = self.spots.joining.is_some();
-                        self.button(g, Hit::Go, R { x: b.x + b.w - 74.0, w: 74.0, ..b }, if busy { "…" } else { "Nối" }, true, a);
+                        self.button(g, Hit::Go, R { x: b.x + b.w - 74.0, w: 74.0, ..b }, if busy { "…" } else { tr!("Nối", "Join") }, true, a);
                     }
                     None => {}
                 }
@@ -1008,13 +1009,13 @@ impl Panel {
             Line::Gear(i) => {
                 let d = &self.gears.mine[i];
                 let audio = d.sort == blue::Sort::Audio;
-                let note = if self.gears.busy.as_ref() == Some(&d.id) { if d.on { "Đang ngắt…" } else { "Đang nối…" } }
-                    else { match (d.on, audio) { (true, true) => "Đã kết nối, bấm để ngắt", (true, false) => "Đã kết nối", (false, true) => "Bấm để nối", (false, false) => "Tự nối khi thiết bị bật lên" } };
+                let note = if self.gears.busy.as_ref() == Some(&d.id) { if d.on { tr!("Đang ngắt…", "Disconnecting…") } else { tr!("Đang nối…", "Connecting…") } }
+                    else { match (d.on, audio) { (true, true) => tr!("Đã kết nối, bấm để ngắt", "Connected, click to disconnect"), (true, false) => tr!("Đã kết nối", "Connected"), (false, true) => tr!("Bấm để nối", "Click to connect"), (false, false) => tr!("Tự nối khi thiết bị bật lên", "Connects when turned on") } };
                 self.paint_row(g, Hit::Row(i), r, d.sort.icon(), d.on, &d.name, note, a);
             }
             Line::Near(i) => {
                 let d = &self.gears.near[i];
-                let note = if self.gears.busy.as_ref() == Some(&d.id) { "Đang ghép…" } else { "Bấm để ghép" };
+                let note = if self.gears.busy.as_ref() == Some(&d.id) { tr!("Đang ghép…", "Pairing…") } else { tr!("Bấm để ghép", "Click to pair") };
                 self.paint_row(g, Hit::Near(i), r, d.sort.icon(), false, &d.name, note, a);
             }
             Line::Tongue(i) => {
@@ -1057,14 +1058,14 @@ impl Panel {
     fn paint_month(&self, g: &Painter, y: f32, a: f32) {
         let (now, (year, month)) = (notes::today(), self.shown());
         g.rrect(R { x: PAD, y: y - 1.0, w: INNER, h: 1.0 }, 0.5, WHITE, 0.14 * a);
-        g.text(&format!("Tháng {month}, {year}"), Font::BodyBold, R { x: PAD + 8.0, y: y + 4.0, w: 200.0, h: 30.0 }, WHITE, a);
+        g.text(&if english() { format!("{} {year}", notes::MONTHS[month as usize % 12]) } else { format!("Tháng {month}, {year}") }, Font::BodyBold, R { x: PAD + 8.0, y: y + 4.0, w: 200.0, h: 30.0 }, WHITE, a);
         for (i, by) in [-1, 1].into_iter().enumerate() {
             let r = R { x: PAD + INNER - 68.0 + i as f32 * 36.0, y: y + 4.0, w: 32.0, h: 30.0 };
             g.rrect(r.inset(1.0), 14.0, WHITE, (0.10 + self.lift(Hit::Turn(by))) * a);
             g.text(if by < 0 { "\u{E76B}" } else { "\u{E76C}" }, Font::IconTiny, r, WHITE, 0.9 * a);
         }
         let w = INNER / 7.0;
-        for (i, d) in ["T2", "T3", "T4", "T5", "T6", "T7", "CN"].into_iter().enumerate() {
+        for (i, d) in tr!(["T2", "T3", "T4", "T5", "T6", "T7", "CN"], ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]).into_iter().enumerate() {
             g.text(d, Font::Tiny, R { x: PAD + i as f32 * w, y: y + MONTH, w, h: DAYS }, WHITE, 0.55 * a);
         }
         let (first, days) = notes::month(year, month);
@@ -1079,7 +1080,7 @@ impl Panel {
 }
 
 /// Tên ngắn của một biểu tượng chạy ngầm: dòng đầu trong lời chú thích của nó.
-fn caption(tip: &str) -> &str { tip.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("Không tên") }
+fn caption(tip: &str) -> &str { tip.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or(tr!("Không tên", "Unnamed")) }
 
 /// Số cột cho `n` biểu tượng: ít thì nằm một hàng, nhiều thì chọn cách xếp ít bỏ trống ô nhất.
 fn across(n: usize) -> usize { if n <= 5 { n.max(1) } else { (4..=6).rev().min_by_key(|c| n.div_ceil(*c) * c - n).unwrap_or(5) } }

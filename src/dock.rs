@@ -256,8 +256,8 @@ impl Dock {
             let _ = RegisterShellHookWindow(touch);
             let mut shell = Shell::new(touch, WM_WORKER);
             shell.ask(Ask::Pins(dir.join("dock.txt")));
-            let slots = vec![Slot::new(Kind::Search, "Tìm ứng dụng", ICON), Slot::new(Kind::Line, "", 1.0),
-                Slot::new(Kind::Tray, "Đang chạy ngầm", ICON), Slot::new(Kind::Quick, "Wi-Fi, Bluetooth, âm thanh", QUICK), Slot::new(Kind::Bell, "Thông báo và lịch", ICON)];
+            let slots = vec![Slot::new(Kind::Search, tr!("Tìm ứng dụng", "Search apps"), ICON), Slot::new(Kind::Line, "", 1.0),
+                Slot::new(Kind::Tray, tr!("Đang chạy ngầm", "Running in the background"), ICON), Slot::new(Kind::Quick, tr!("Wi-Fi, Bluetooth, âm thanh", "Wi-Fi, Bluetooth, sound"), QUICK), Slot::new(Kind::Bell, tr!("Thông báo và lịch", "Notifications and calendar"), ICON)];
             let at = ((m.left + m.right - size.0) / 2 - m.left, m.bottom - size.1 - m.top);
             let glass = Glass::new(view, RECT { left: at.0, top: at.1, right: at.0 + size.0, bottom: at.1 + size.1 });
             let mut d = Self {
@@ -464,7 +464,7 @@ impl Dock {
             Some(i) => self.slots[i].pinned = need,
             None if need => {
                 let at = self.slots.iter().position(|s| s.kind == Kind::Quick).unwrap_or(0);
-                self.slots.insert(at, Slot::new(Kind::Lang, "Ngôn ngữ gõ", ICON));
+                self.slots.insert(at, Slot::new(Kind::Lang, tr!("Ngôn ngữ gõ", "Input language"), ICON));
             }
             None => {}
         }
@@ -783,7 +783,7 @@ impl Dock {
             // Bảng tự đóng khi ứng dụng hiện cửa sổ hay menu của nó lên.
             Act::Icon(key, how) => {
                 if self.icons.as_ref().is_some_and(|i| i.press(key, how).is_err()) {
-                    if let Some(p) = &mut self.panel { (p.fault, p.dirty) = (Some("Ứng dụng này chạy với quyền quản trị nên không bấm từ đây được".into()), true); }
+                    if let Some(p) = &mut self.panel { (p.fault, p.dirty) = (Some(tr!("Ứng dụng này chạy với quyền quản trị nên không bấm từ đây được", "This app runs as administrator, so it can't be clicked from here").into()), true); }
                 }
                 return None;
             }
@@ -876,12 +876,12 @@ impl Dock {
                 v.push((100 + n, if t.chars().count() > 50 { t.chars().take(48).collect::<String>() + "…" } else { t }));
             }
             if !s.wins.is_empty() { v.push((0, String::new())); }
-            v.push((1, if s.wins.is_empty() { "Mở" } else { "Mở thêm cửa sổ" }.into()));
-            v.push((2, if s.pinned { "Bỏ ghim" } else { "Ghim vào thanh" }.into()));
-            if !s.wins.is_empty() { v.push((3, if s.wins.len() > 1 { "Đóng tất cả cửa sổ" } else { "Đóng cửa sổ" }.into())); }
+            v.push((1, if s.wins.is_empty() { tr!("Mở", "Open") } else { tr!("Mở thêm cửa sổ", "New window") }.into()));
+            v.push((2, if s.pinned { tr!("Bỏ ghim", "Unpin") } else { tr!("Ghim vào thanh", "Pin to dock") }.into()));
+            if !s.wins.is_empty() { v.push((3, if s.wins.len() > 1 { tr!("Đóng tất cả cửa sổ", "Close all windows") } else { tr!("Đóng cửa sổ", "Close window") }.into())); }
         } else {
-            v.push((10, "Hiện taskbar Windows trong 20 giây".into()));
-            v.push((11, "Cài đặt…".into()));
+            v.push((10, tr!("Hiện taskbar Windows trong 20 giây", "Show the Windows taskbar for 20 seconds").into()));
+            v.push((11, tr!("Cài đặt…", "Settings…").into()));
         }
         self.asked = Some(app.map_or((None, Vec::new()), |s| (Some(s.path.clone()), s.wins.clone())));
         (self.launcher, self.panel) = (None, None);

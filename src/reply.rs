@@ -62,7 +62,7 @@ impl Reply {
             let brush = CreateSolidBrush(BACK);
             BRUSH.set(brush.0 as isize);
             let (w, h) = (at.right - at.left, at.bottom - at.top);
-            let hwnd = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, w!("DynamicWindowsReply"), w!("Trả lời"), WS_POPUP, at.left, at.top, w, h, None, None, Some(inst), None)?;
+            let hwnd = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, w!("DynamicWindowsReply"), &windows::core::HSTRING::from(tr!("Trả lời", "Reply")), WS_POPUP, at.left, at.top, w, h, None, None, Some(inst), None)?;
             let r = CreateRoundRectRgn(0, 0, w + 1, h + 1, h, h);
             SetWindowRgn(hwnd, Some(r), false);
             // Không để kính lỏng chụp phải ô này.

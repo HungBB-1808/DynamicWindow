@@ -1,6 +1,7 @@
 //! Cài đặt của người dùng: lưu ở %APPDATA%\DynamicWindows\settings.txt.
 use std::fs;
 use std::path::{Path, PathBuf};
+use crate::words::Lang;
 use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::ERROR_SUCCESS;
 use windows::Win32::System::Registry::*;
@@ -54,12 +55,15 @@ pub struct Config {
     pub save_files: String,
     /// Windows + phím cách đi lần lượt qua mọi ngôn ngữ gõ.
     pub turn: bool,
+    pub lang: Lang,
+    /// Hỏi GitHub mỗi ngày xem có bản mới không.
+    pub update: bool,
 }
 
 impl Default for Config {
     fn default() -> Self {
         Self { glass: Glass::Auto, dock: Dock::Show, size: 100, align: Align::Center, gap: 8, monitor: String::new(),
-            music: true, levels: true, timer: true, battery: true, mail: true, peek: true, fullscreen: true, droplet: true, dropped: false, bloom: true, save_to: String::new(), save_files: String::new(), turn: true }
+            music: true, levels: true, timer: true, battery: true, mail: true, peek: true, fullscreen: true, droplet: true, dropped: false, bloom: true, save_to: String::new(), save_files: String::new(), turn: true, lang: Lang::Auto, update: true }
     }
 }
 
@@ -93,6 +97,8 @@ impl Config {
                 "save" => c.save_to = v.into(),
                 "files" => c.save_files = v.into(),
                 "turn" => c.turn = flag(c.turn),
+                "lang" => c.lang = match v { "vi" => Lang::Vi, "en" => Lang::En, _ => Lang::Auto },
+                "update" => c.update = flag(c.update),
                 _ => {}
             }
         }
@@ -105,9 +111,10 @@ impl Config {
         let glass = match self.glass { Glass::Auto => "auto", Glass::Liquid => "liquid", Glass::Frosted => "frosted" };
         let dock = match self.dock { Dock::Off => "off", Dock::Show => "show", Dock::Hide => "hide" };
         let align = match self.align { Align::Left => "left", Align::Center => "center", Align::Right => "right" };
-        format!("v=2\nglass={glass}\ndock={dock}\nsize={}\nalign={align}\ngap={}\nmonitor={}\nmusic={}\nlevels={}\ntimer={}\nbattery={}\nmail={}\npeek={}\nfullscreen={}\ndroplet={}\ndropped={}\nbloom={}\nsave={}\nfiles={}\nturn={}\n",
+        let lang = match self.lang { Lang::Auto => "auto", Lang::Vi => "vi", Lang::En => "en" };
+        format!("v=2\nglass={glass}\ndock={dock}\nsize={}\nalign={align}\ngap={}\nmonitor={}\nmusic={}\nlevels={}\ntimer={}\nbattery={}\nmail={}\npeek={}\nfullscreen={}\ndroplet={}\ndropped={}\nbloom={}\nsave={}\nfiles={}\nturn={}\nlang={lang}\nupdate={}\n",
             self.size, self.gap, self.monitor, self.music as u8, self.levels as u8, self.timer as u8, self.battery as u8, self.mail as u8, self.peek as u8, self.fullscreen as u8,
-            self.droplet as u8, self.dropped as u8, self.bloom as u8, self.save_to, self.save_files, self.turn as u8)
+            self.droplet as u8, self.dropped as u8, self.bloom as u8, self.save_to, self.save_files, self.turn as u8, self.update as u8)
     }
 
     pub fn load(dir: &Path) -> Self {
@@ -132,9 +139,6 @@ const RUN: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
 const APPROVED: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run");
 const NAME: PCWSTR = w!("DynamicWindows");
 
-fn command() -> Option<String> {
-    Some(format!("\"{}\"", std::env::current_exe().ok()?.display()))
-}
 
 pub fn autostart() -> bool {
     unsafe {
@@ -146,11 +150,12 @@ pub fn autostart() -> bool {
     }
 }
 
-pub fn set_autostart(on: bool) -> bool {
+pub fn set_autostart(on: bool) -> bool { std::env::current_exe().is_ok_and(|e| set_autostart_at(&e, on)) }
+
+pub fn set_autostart_at(exe: &Path, on: bool) -> bool {
     unsafe {
         if !on { let _ = RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN, NAME); return !autostart(); }
-        let Some(c) = command() else { return false };
-        let c = HSTRING::from(c);
+        let c = HSTRING::from(format!("\"{}\"", exe.display()));
         let _ = RegDeleteKeyValueW(HKEY_CURRENT_USER, APPROVED, NAME);
         RegSetKeyValueW(HKEY_CURRENT_USER, RUN, NAME, REG_SZ.0, Some(c.as_ptr().cast()), (c.len() as u32 + 1) * 2) == ERROR_SUCCESS
     }
@@ -168,7 +173,7 @@ mod tests {
     #[test]
     fn survives_a_round_trip() {
         let c = Config { glass: Glass::Frosted, dock: Dock::Hide, size: 115, align: Align::Right, gap: 3, monitor: r"\\?\DISPLAY#X=1".into(),
-            music: false, levels: false, timer: true, battery: false, mail: false, peek: false, fullscreen: false, droplet: false, dropped: true, bloom: false, save_to: r"D:\Ảnh của tôi = 1".into(), save_files: r"E:\Tệp".into(), turn: false };
+            music: false, levels: false, timer: true, battery: false, mail: false, peek: false, fullscreen: false, droplet: false, dropped: true, bloom: false, save_to: r"D:\Ảnh của tôi = 1".into(), save_files: r"E:\Tệp".into(), turn: false, lang: Lang::En, update: false };
         assert_eq!(Config::parse(&c.text()), c);
     }
 

@@ -202,8 +202,8 @@ fn pair(d: &DeviceInformation, tell: &Sender<Ask>, answer: Arc<Mutex<Option<Send
     };
     match run() {
         Ok(DevicePairingResultStatus::Paired | DevicePairingResultStatus::AlreadyPaired) => Ok(()),
-        Ok(s) => { log::line(&format!("Không ghép được thiết bị Bluetooth: {}", s.0)); Err("Chưa ghép được. Hãy để thiết bị ở chế độ ghép đôi rồi thử lại".into()) }
-        Err(e) => { log::line(&format!("Không ghép được thiết bị Bluetooth: {e}")); Err("Windows không cho ghép thiết bị này".into()) }
+        Ok(s) => { log::line(&format!("Không ghép được thiết bị Bluetooth: {}", s.0)); Err(tr!("Chưa ghép được. Hãy để thiết bị ở chế độ ghép đôi rồi thử lại", "Couldn't pair. Put the device in pairing mode and try again").into()) }
+        Err(e) => { log::line(&format!("Không ghép được thiết bị Bluetooth: {e}")); Err(tr!("Windows không cho ghép thiết bị này", "Windows won't let this device pair").into()) }
     }
 }
 
@@ -218,7 +218,7 @@ fn work(own: Sender<Ask>, asked: Receiver<Ask>, send: impl Fn(&View) -> bool) {
         if std::mem::take(&mut read) {
             match paired() {
                 Ok(l) => { v.mine = tidy(l.iter().filter_map(gear).collect()); mine = l; }
-                Err(e) => { log::line(&format!("Không đọc được thiết bị Bluetooth: {e}")); v.fault = Some("Windows không cho đọc danh sách thiết bị".into()); }
+                Err(e) => { log::line(&format!("Không đọc được thiết bị Bluetooth: {e}")); v.fault = Some(tr!("Windows không cho đọc danh sách thiết bị", "Windows won't share the device list").into()); }
             }
             v.looking = false;
         }
@@ -233,7 +233,7 @@ fn work(own: Sender<Ask>, asked: Receiver<Ask>, send: impl Fn(&View) -> bool) {
             Ask::Seek(on) => {
                 near.clear();
                 seek = if on { Seek::start(own.clone()).map_err(|e| log::line(&format!("Không tìm được thiết bị Bluetooth: {e}"))).ok() } else { None };
-                v.fault = (on && seek.is_none()).then(|| "Windows không cho tìm thiết bị mới".into());
+                v.fault = (on && seek.is_none()).then(|| tr!("Windows không cho tìm thiết bị mới", "Windows won't search for new devices").into());
             }
             Ask::Near(d) => if let Ok(id) = d.Id() { near.insert(id.to_string(), d); },
             Ask::Gone(id) => { near.remove(&id); }
@@ -244,7 +244,7 @@ fn work(own: Sender<Ask>, asked: Receiver<Ask>, send: impl Fn(&View) -> bool) {
                 let own = own.clone();
                 std::thread::spawn(move || {
                     unsafe { let _ = CoInitializeEx(None, COINIT_MULTITHREADED); }
-                    let r = link(c, on).map_err(|e| { log::line(&format!("Không {} được thiết bị Bluetooth: {e}", if on { "nối" } else { "ngắt" })); "Thiết bị này tự nối khi bạn bật nó lên".to_string() });
+                    let r = link(c, on).map_err(|e| { log::line(&format!("Không {} được thiết bị Bluetooth: {e}", if on { "nối" } else { "ngắt" })); tr!("Thiết bị này tự nối khi bạn bật nó lên", "This device connects by itself when you turn it on").to_string() });
                     // Lệnh trả lời ngay, còn sóng thì cần thêm thời gian.
                     if r.is_ok() {
                         for _ in 0..10 {

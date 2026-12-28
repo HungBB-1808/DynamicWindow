@@ -85,7 +85,7 @@ impl Launcher {
             RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(wndproc), hInstance: inst, hCursor: LoadCursorW(None, IDC_ARROW)?, lpszClassName: w!("DynamicWindowsSearch"), ..Default::default() });
             let (cw, ch) = (((W + 2.0 * EDGE) * scale) as i32, ((H + 2.0 * EDGE) * scale) as i32);
             let (left, top) = ((x - cw / 2).max(mon.left), (foot - ch + (EDGE * scale) as i32).max(mon.top));
-            let hwnd = CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOPMOST | WS_EX_TOOLWINDOW, w!("DynamicWindowsSearch"), w!("Tìm ứng dụng"), WS_POPUP,
+            let hwnd = CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOPMOST | WS_EX_TOOLWINDOW, w!("DynamicWindowsSearch"), &windows::core::HSTRING::from(tr!("Tìm ứng dụng", "Search apps")), WS_POPUP,
                 left, top, cw, ch, None, None, Some(inst), None)?;
             let mut open = Spring::at(0.0);
             open.to(1.0, 0.34, 0.80);
@@ -238,7 +238,7 @@ impl Launcher {
         g.text("\u{E721}", Font::IconSmall, R { x: field.x + 6.0, w: 32.0, ..field }, WHITE, 0.8 * a);
         let line = R { x: field.x + 44.0, w: field.w - 56.0, ..field };
         if self.query.is_empty() {
-            g.text("Gõ tên ứng dụng, không cần dấu", Font::BodyBold, line, WHITE, 0.42 * a);
+            g.text(tr!("Gõ tên ứng dụng, không cần dấu", "Type an app name"), Font::BodyBold, line, WHITE, 0.42 * a);
         } else {
             g.text(&self.query, Font::BodyBold, line, WHITE, a);
         }
@@ -247,7 +247,7 @@ impl Launcher {
 
         let grid = R { x: 0.0, y: TOP, w: W, h: ROWS as f32 * CELL.1 };
         if self.shown.is_empty() {
-            let t = if !self.ready { "Đang tìm các ứng dụng…".to_string() } else { format!("Không có ứng dụng nào khớp. Nhấn Enter để tìm “{}” trên web.", self.query.trim()) };
+            let t = if !self.ready { tr!("Đang tìm các ứng dụng…", "Looking for apps…").to_string() } else { trf!("Không có ứng dụng nào khớp. Nhấn Enter để tìm “{}” trên web.", "No matching apps. Press Enter to search the web for “{}”.", self.query.trim()) };
             g.text(&t, Font::Mid, R { h: 60.0, ..grid }, WHITE, 0.7 * a);
             return;
         }

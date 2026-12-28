@@ -358,7 +358,7 @@ impl Model {
             }
             Compact::TimeUp => {
                 p.text(WATCH, Font::IconSmall, row(10.0, 26.0), AMBER, a);
-                p.text("Hết giờ!", Font::Small, row(44.0, r - 44.0), AMBER, a);
+                p.text(tr!("Hết giờ!", "Time's up!"), Font::Small, row(44.0, r - 44.0), AMBER, a);
             }
         }
     }
@@ -387,7 +387,7 @@ impl Model {
         p.text(&self.time, Font::Big, R::new(l, 12.0, 130.0, 46.0), WHITE, a);
         p.text(&self.date, Font::BodyRight, R::new(l + 110.0, 14.0, r - l - 110.0, 22.0), WHITE, a * 0.85);
         if let Some((pct, ac)) = self.battery {
-            let s = if ac { format!("Đang sạc  {pct}%") } else { format!("Pin {pct}%") };
+            let s = if ac { trf!("Đang sạc  {pct}%", "Charging  {pct}%") } else { trf!("Pin {pct}%", "Battery {pct}%") };
             p.text(&s, Font::SmallRight, R::new(l + 110.0, 35.0, r - l - 124.0, 20.0), WHITE, a * 0.65);
             p.circle(r - 4.0, 45.0, 3.5, battery_colour(pct, ac), a);
         }
@@ -416,7 +416,7 @@ impl Model {
         if !self.show_timer {
         } else if self.timer == Timer::Off {
             p.text(WATCH, Font::IconSmall, R::new(l, y, 22.0, TIMER), WHITE, a * 0.85);
-            p.text("Hẹn giờ (phút)", Font::Body, R::new(l + 30.0, y, 114.0, TIMER), WHITE, a * 0.85);
+            p.text(tr!("Hẹn giờ (phút)", "Timer (minutes)"), Font::Body, R::new(l + 30.0, y, 114.0, TIMER), WHITE, a * 0.85);
         } else {
             p.ring(l + 12.0, y + TIMER / 2.0, 10.0, 3.0, self.timer.fraction(now), AMBER, a);
             p.text(&self.timer.label(now), Font::Title, R::new(l + 34.0, y, 120.0, TIMER), AMBER, a);
@@ -432,7 +432,7 @@ impl Model {
                 Hit::Next => (NEXT.into(), Font::Icon),
                 Hit::Play => (if self.track.as_ref().is_some_and(|t| t.playing) { PAUSE } else { PLAY }.into(), Font::IconBig),
                 Hit::Preset(i) => (PRESETS[i].to_string(), Font::Chip),
-                Hit::TimerAdd => ("+1 phút".into(), Font::Chip),
+                Hit::TimerAdd => (tr!("+1 phút", "+1 min").into(), Font::Chip),
                 Hit::TimerToggle => (if self.timer.running() { PAUSE } else { PLAY }.into(), Font::IconSmall),
                 Hit::TimerStop => (CLOSE.into(), Font::IconSmall),
                 Hit::Item(i) => { self.draw_tile(p, &self.shelf[i], r, lift, a); continue; }
@@ -440,7 +440,7 @@ impl Model {
                     let n = self.shelf.len();
                     for d in [5.0, 0.0] { p.rrect(R::new(r.x + d, r.y + d - 2.0, r.w - 5.0, r.h - 5.0), 12.0, WHITE, a * (0.12 + lift * 0.5)); }
                     p.text(&if n > TILES { format!("+{}", n - TILES) } else { n.to_string() }, Font::Chip, r, WHITE, a);
-                    p.text("Tất cả", Font::Tiny, R::new(r.x - 6.0, r.y + TILE + 1.0, r.w + 12.0, 17.0), WHITE, a * 0.72);
+                    p.text(tr!("Tất cả", "All"), Font::Tiny, R::new(r.x - 6.0, r.y + TILE + 1.0, r.w + 12.0, 17.0), WHITE, a * 0.72);
                     continue;
                 }
                 Hit::Mail => {
@@ -481,7 +481,7 @@ impl Model {
             match h {
                 Hit::Answer(_) if self.wide && r.w > 40.0 => {
                     p.rrect(r, r.h / 2.0, WHITE, a * (0.13 + look(h)));
-                    p.text(&format!("Trả lời {}…", m.who), Font::Body, R::new(r.x + 13.0, r.y, r.w - 26.0, r.h), WHITE, a * 0.6);
+                    p.text(&trf!("Trả lời {}…", "Reply to {}…", m.who), Font::Body, R::new(r.x + 13.0, r.y, r.w - 26.0, r.h), WHITE, a * 0.6);
                 }
                 Hit::Answer(_) | Hit::Post => {
                     let send = h == Hit::Post;
@@ -519,12 +519,12 @@ impl Model {
     }
 
     fn draw_mail(&self, p: &Painter, a: f32) {
-        p.text("Tin nhắn", Font::Title, R::new(PAD, 12.0, 200.0, 32.0), WHITE, a);
-        if self.mail.is_empty() { p.text("Chưa có tin nhắn nào", Font::Body, R::new(PAD, MAIL_HEAD, 300.0, 40.0), WHITE, a * 0.6); }
+        p.text(tr!("Tin nhắn", "Messages"), Font::Title, R::new(PAD, 12.0, 200.0, 32.0), WHITE, a);
+        if self.mail.is_empty() { p.text(tr!("Chưa có tin nhắn nào", "No messages yet"), Font::Body, R::new(PAD, MAIL_HEAD, 300.0, 40.0), WHITE, a * 0.6); }
         for (h, r) in self.targets() {
             let lift = if self.hot == Some((h, true)) { 0.16 } else if self.hot.is_some_and(|(x, _)| x == h) { 0.10 } else { 0.0 };
             match h {
-                Hit::Clear => { p.rrect(r, r.h / 2.0, WHITE, a * (0.13 + lift)); p.text("Xoá", Font::Chip, r, WHITE, a); }
+                Hit::Clear => { p.rrect(r, r.h / 2.0, WHITE, a * (0.13 + lift)); p.text(tr!("Xoá", "Clear"), Font::Chip, r, WHITE, a); }
                 Hit::Answer(i) if self.answering == Some(i) => {}
                 Hit::Answer(_) => { p.rrect(r, r.h / 2.0, WHITE, a * (0.13 + lift)); p.text(ANSWER, Font::IconSmall, r, WHITE, a); }
                 Hit::Letter(i) => {

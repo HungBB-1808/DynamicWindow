@@ -378,7 +378,7 @@ pub fn unveil_all() {
 
 struct Tab { hwnd: HWND, doc: IUIAutomationElement }
 
-const CLOSED: &str = "Messenger chưa mở trong trình duyệt";
+fn closed() -> &'static str { tr!("Messenger chưa mở trong trình duyệt", "Messenger isn't open in the browser") }
 
 /// Người mang tên này. Tên ngắn lấy từ tiêu đề thẻ thì chỉ nhận dòng đang có tin chưa đọc, hoặc
 /// dòng mới nhất nếu không ai khác trùng tên: trong nhóm, tiêu đề ghi tên người gửi chứ không phải
@@ -391,8 +391,8 @@ fn pick(mut all: Vec<Row>, name: &str) -> Res<Person> {
         let alone = all.len() == 1 && all.first().map(|r| &r.who.id) == top.as_ref();
         if !alone { all.retain(|r| r.unread); }
     }
-    if all.len() > 1 { return Err("Có người trùng tên nên chưa gửi".into()); }
-    all.pop().map(|r| r.who).ok_or("Không chắc là ai trong danh sách, hãy mở Messenger".into())
+    if all.len() > 1 { return Err(tr!("Có người trùng tên nên chưa gửi", "Not sent: several people share this name").into()); }
+    all.pop().map(|r| r.who).ok_or(tr!("Không chắc là ai trong danh sách, hãy mở Messenger", "Not sure who this is in the list. Open Messenger").into())
 }
 
 /// Một dòng trong danh sách trò chuyện của Messenger.
@@ -432,21 +432,21 @@ fn deliver(room: &mut impl Room, on: Site, owner: HWND, to: &Person, items: &[It
     // Mở khung chat có thể đã kéo cửa sổ vô hình lên giữ bàn phím, nên phải nghe từ trước đó.
     let _ears = Ears::new(room.hwnd())?;
     room.enter(to)?;
-    if typed() { return Err("Bạn vừa gõ phím nên chưa gửi".into()); }
-    if !room.empty() { return Err("Ô chat đang có tin viết dở nên chưa gửi".into()); }
+    if typed() { return Err(tr!("Bạn vừa gõ phím nên chưa gửi", "Not sent: you were typing").into()); }
+    if !room.empty() { return Err(tr!("Ô chat đang có tin viết dở nên chưa gửi", "Not sent: the chat has an unfinished message").into()); }
     // Tới đây mới cần bàn phím, để mượn trong thời gian ngắn nhất.
     hands_off()?;
     let h = room.hwnd();
     unsafe { let _ = SetForegroundWindow(h); }
-    until(1500, || (unsafe { GetForegroundWindow() } == h).then_some(())).ok_or(format!("Không dùng được cửa sổ {}", on.name()))?;
-    if !focus(room, to) { return Err("Không vào được ô soạn tin".into()); }
+    until(1500, || (unsafe { GetForegroundWindow() } == h).then_some(())).ok_or(trf!("Không dùng được cửa sổ {}", "Couldn't use the {} window", on.name()))?;
+    if !focus(room, to) { return Err(tr!("Không vào được ô soạn tin", "Couldn't reach the message box").into()); }
     std::thread::sleep(Duration::from_millis(150));
     let (start, last) = (room.load(), room.mine());
     let words = items.iter().all(|i| i.text.is_some());
 
-    shelf::to_clipboard(owner, items).map_err(|_| "Không chép được nội dung")?;
+    shelf::to_clipboard(owner, items).map_err(|_| tr!("Không chép được nội dung", "Couldn't copy the content"))?;
     hands_off()?;
-    if !room.safe(to) || !room.empty() || typed() { return Err("Bạn vừa gõ phím nên chưa gửi".into()); }
+    if !room.safe(to) || !room.empty() || typed() { return Err(tr!("Bạn vừa gõ phím nên chưa gửi", "Not sent: you were typing").into()); }
     keys(&[VK_CONTROL, VK_V]);
     // Dán xong thật rồi mới gửi: chữ đã vào ô, hoặc tệp đã hiện và không còn thay đổi.
     let (mut still, mut before, mut gone) = (0, start, false);
@@ -460,17 +460,17 @@ fn deliver(room: &mut impl Room, on: Site, owner: HWND, to: &Person, items: &[It
         still = if n == before { still + 1 } else { 0 };
         before = n;
         (room.landed(words, start) && (words || still >= 6)).then_some(())
-    }).ok_or("Chưa thấy tệp được đính kèm nên chưa gửi")?;
+    }).ok_or(tr!("Chưa thấy tệp được đính kèm nên chưa gửi", "Not sent: the attachment didn't appear"))?;
     if gone { return Ok(()); }
-    let pasted = format!("Bạn vừa gõ phím nên chưa gửi, xem lại {}", on.name());
+    let pasted = trf!("Bạn vừa gõ phím nên chưa gửi, xem lại {}", "Not sent: you were typing. Check {}", on.name());
     if typed() { return Err(pasted); }
 
-    if !focus(room, to) { return Err("Đã dán, nhưng cửa sổ vừa đổi nên chưa gửi".into()); }
+    if !focus(room, to) { return Err(tr!("Đã dán, nhưng cửa sổ vừa đổi nên chưa gửi", "Pasted but not sent: the window changed").into()); }
     hands_off()?;
-    if !room.safe(to) { return Err("Đã dán, nhưng cửa sổ vừa đổi nên chưa gửi".into()); }
+    if !room.safe(to) { return Err(tr!("Đã dán, nhưng cửa sổ vừa đổi nên chưa gửi", "Pasted but not sent: the window changed").into()); }
     if typed() { return Err(pasted); }
     keys(&[VK_RETURN]);
-    until(12_000, || room.sent(words, start, &last).then_some(())).ok_or(format!("Đã nhấn gửi, hãy xem lại trên {}", on.name()))
+    until(12_000, || room.sent(words, start, &last).then_some(())).ok_or(trf!("Đã nhấn gửi, hãy xem lại trên {}", "Send was pressed. Please check {}", on.name()))
 }
 
 impl Web {
@@ -621,10 +621,10 @@ impl Web {
         let mut at = self.own.borrow().as_ref().map(|o| o.0);
         if at.is_none() {
             let ours = |n: &str| self.titled(n) || self.maybe(n);
-            let h = self.windows().into_iter().find(|h| ours(&apps::title(*h)) || self.tabs(*h).iter().any(|t| unsafe { t.CurrentName() }.is_ok_and(|n| ours(&n.to_string())))).ok_or(CLOSED)?;
-            at = Some(self.private(&apps::exe(h)).ok_or("Không mở được trang tin nhắn")?.hwnd);
+            let h = self.windows().into_iter().find(|h| ours(&apps::title(*h)) || self.tabs(*h).iter().any(|t| unsafe { t.CurrentName() }.is_ok_and(|n| ours(&n.to_string())))).ok_or_else(closed)?;
+            at = Some(self.private(&apps::exe(h)).ok_or(tr!("Không mở được trang tin nhắn", "Couldn't open the messages page"))?.hwnd);
         }
-        let h = at.ok_or(CLOSED)?;
+        let h = at.ok_or_else(closed)?;
         // Danh sách hiện ra trước, dấu chưa đọc có thể tới sau một nhịp.
         let v = until(1500, || self.unread(h).filter(|v| !v.is_empty())).unwrap_or_default();
         Ok(v.into_iter().map(|(p, t, f)| (p.name, t, f)).collect())
@@ -661,8 +661,8 @@ impl Web {
     }
 
     fn people(&self) -> Res<(Vec<Person>, Vec<Option<Icon>>)> {
-        let t = self.find().ok_or(CLOSED)?;
-        let rows = until(4000, || self.rows(&t).ok().filter(|v| !v.is_empty())).ok_or("Không thấy cuộc trò chuyện nào trên trang")?;
+        let t = self.find().ok_or_else(closed)?;
+        let rows = until(4000, || self.rows(&t).ok().filter(|v| !v.is_empty())).ok_or(tr!("Không thấy cuộc trò chuyện nào trên trang", "No chats found on the page"))?;
         let faces = self.faces(t.hwnd, &rows.iter().map(|r| r.pic).collect::<Vec<_>>());
         Ok((rows.into_iter().map(|r| r.who).collect(), faces))
     }
@@ -765,8 +765,8 @@ impl Web {
     /// Tìm mã của người chỉ biết tên. Trùng tên thì thôi.
     fn known(&self, on: Site, to: &Person) -> Res<Person> {
         if to.id != UNKNOWN || on == Site::Zalo { return Ok(to.clone()); }
-        let t = self.find().ok_or(CLOSED)?;
-        let all = until(4000, || self.rows(&t).ok().filter(|v| !v.is_empty())).ok_or("Không thấy cuộc trò chuyện nào trên trang")?;
+        let t = self.find().ok_or_else(closed)?;
+        let all = until(4000, || self.rows(&t).ok().filter(|v| !v.is_empty())).ok_or(tr!("Không thấy cuộc trò chuyện nào trên trang", "No chats found on the page"))?;
         pick(all, &to.name)
     }
 
@@ -774,7 +774,7 @@ impl Web {
         self.show.set(true);
         match on {
             Site::Messenger => {
-                let tab = self.find().ok_or(CLOSED)?;
+                let tab = self.find().ok_or_else(closed)?;
                 self.front(tab.hwnd);
                 let to = self.known(on, to)?;
                 Messenger { web: self, tab, foot: None }.enter(&to)
@@ -787,7 +787,7 @@ impl Web {
         let before = unsafe { GetForegroundWindow() };
         let (hwnd, r) = match on {
             Site::Messenger => {
-                let tab = self.find().ok_or(CLOSED)?;
+                let tab = self.find().ok_or_else(closed)?;
                 self.borrow(tab.hwnd);
                 (tab.hwnd, deliver(&mut Messenger { web: self, tab, foot: None }, on, self.owner, to, &items))
             }
@@ -829,7 +829,7 @@ impl Web {
     }
 
     fn zalo(&self) -> Res<Zalo<'_>> {
-        let hwnd = zalo_window(self.test.is_some()).ok_or("Zalo chưa mở")?;
+        let hwnd = zalo_window(self.test.is_some()).ok_or(tr!("Zalo chưa mở", "Zalo isn't open"))?;
         self.borrow(hwnd);
         let found = until(4000, || unsafe {
             let c = self.uia.CreatePropertyCondition(UIA_AutomationIdPropertyId, &VARIANT::from(BSTR::from("RootWebArea"))).ok()?;
@@ -837,7 +837,7 @@ impl Web {
             let z = Zalo { web: self, hwnd, doc };
             (!z.rows().is_empty()).then_some(z)
         });
-        found.ok_or("Không thấy danh sách trò chuyện trong Zalo".into())
+        found.ok_or(tr!("Không thấy danh sách trò chuyện trong Zalo", "Couldn't find the chat list in Zalo").into())
     }
 
     fn callers(&self) -> Res<(Vec<Person>, Vec<Option<Icon>>)> {
@@ -866,14 +866,14 @@ impl Room for Messenger<'_> {
     fn enter(&mut self, to: &Person) -> Res<()> {
         let (w, t) = (self.web, &self.tab);
         if !self.here(to) {
-            let link = w.links(t).into_iter().find(|(id, _)| *id == to.id).ok_or("Không còn thấy người này trong danh sách")?.1;
-            if !invoke(&link) { return Err("Không mở được cuộc trò chuyện".into()); }
-            until(6000, || self.here(to).then_some(())).ok_or("Không mở được cuộc trò chuyện")?;
+            let link = w.links(t).into_iter().find(|(id, _)| *id == to.id).ok_or(tr!("Không còn thấy người này trong danh sách", "This person is no longer in the list"))?.1;
+            if !invoke(&link) { return Err(tr!("Không mở được cuộc trò chuyện", "Couldn't open the chat").into()); }
+            until(6000, || self.here(to).then_some(())).ok_or(tr!("Không mở được cuộc trò chuyện", "Couldn't open the chat"))?;
         }
         // Địa chỉ có thể đổi trước nội dung: chờ tên ở đầu khung chat khớp mới làm tiếp.
-        let c = until(6000, || w.composer(t).filter(|(_, r)| w.headed(t, &to.name, r))).ok_or("Không chắc đúng người nên chưa gửi")?.0;
+        let c = until(6000, || w.composer(t).filter(|(_, r)| w.headed(t, &to.name, r))).ok_or(tr!("Không chắc đúng người nên chưa gửi", "Not sent: not sure it's the right person"))?.0;
         self.foot = w.foot(t, &c);
-        if self.foot.is_none() { Err("Không thấy khung soạn tin".into()) } else { Ok(()) }
+        if self.foot.is_none() { Err(tr!("Không thấy khung soạn tin", "Couldn't find the message box").into()) } else { Ok(()) }
     }
     fn safe(&self, to: &Person) -> bool {
         unsafe {
@@ -913,16 +913,16 @@ impl Room for Zalo<'_> {
     fn hwnd(&self) -> HWND { self.hwnd }
     fn enter(&mut self, to: &Person) -> Res<()> {
         let mut same: Vec<_> = self.rows().into_iter().filter(|r| r.0 == to.name).collect();
-        if same.len() > 1 { return Err("Có người trùng tên nên chưa gửi".into()); }
-        let row = same.pop().ok_or("Không còn thấy người này trong danh sách")?.1;
+        if same.len() > 1 { return Err(tr!("Có người trùng tên nên chưa gửi", "Not sent: several people share this name").into()); }
+        let row = same.pop().ok_or(tr!("Không còn thấy người này trong danh sách", "This person is no longer in the list"))?.1;
         if self.title() != to.name {
-            if !invoke(&row) { return Err("Không mở được cuộc trò chuyện".into()); }
-            until(6000, || (self.title() == to.name).then_some(())).ok_or("Không chắc đúng người nên chưa gửi")?;
+            if !invoke(&row) { return Err(tr!("Không mở được cuộc trò chuyện", "Couldn't open the chat").into()); }
+            until(6000, || (self.title() == to.name).then_some(())).ok_or(tr!("Không chắc đúng người nên chưa gửi", "Not sent: not sure it's the right person"))?;
             // Đợi phần còn lại của khung chat đổi theo, rồi kiểm tra lại.
             std::thread::sleep(Duration::from_millis(400));
         }
-        until(3000, || self.web.part(&self.doc, "richInput")).ok_or("Không thấy khung soạn tin")?;
-        if self.title() == to.name { Ok(()) } else { Err("Không chắc đúng người nên chưa gửi".into()) }
+        until(3000, || self.web.part(&self.doc, "richInput")).ok_or(tr!("Không thấy khung soạn tin", "Couldn't find the message box"))?;
+        if self.title() == to.name { Ok(()) } else { Err(tr!("Không chắc đúng người nên chưa gửi", "Not sent: not sure it's the right person").into()) }
     }
     fn safe(&self, to: &Person) -> bool {
         unsafe {
@@ -1018,7 +1018,7 @@ fn select(t: &IUIAutomationElement) -> bool {
 /// Chờ người dùng nhả các phím bổ trợ và chuột, để phím mình gửi không bị ghép với phím họ đang giữ.
 fn hands_off() -> Res<()> {
     until(3000, || [VK_CONTROL, VK_SHIFT, VK_MENU, VK_LWIN, VK_RWIN, VK_LBUTTON].iter().all(|k| unsafe { GetAsyncKeyState(k.0 as i32) } >= 0).then_some(()))
-        .ok_or("Đang có phím được giữ nên chưa gửi".into())
+        .ok_or(tr!("Đang có phím được giữ nên chưa gửi", "Not sent: a key is being held down").into())
 }
 
 /// Đánh dấu phím do chính mình nhấn, để phân biệt với phím của người dùng.
@@ -1050,7 +1050,7 @@ impl Ears {
             while GetMessageW(&mut m, None, 0, 0).0 > 0 {}
             let _ = UnhookWindowsHookEx(hook);
         });
-        rx.recv().ok().flatten().map(Self).ok_or("Không theo dõi được bàn phím nên chưa gửi".into())
+        rx.recv().ok().flatten().map(Self).ok_or(tr!("Không theo dõi được bàn phím nên chưa gửi", "Not sent: couldn't watch the keyboard").into())
     }
 }
 impl Drop for Ears { fn drop(&mut self) { unsafe { let _ = PostThreadMessageW(self.0, WM_QUIT, WPARAM(0), LPARAM(0)); } } }
@@ -1085,7 +1085,7 @@ pub fn serve(test: Option<String>) {
         BUSY.store(begun.elapsed().as_millis() as u64 + 1, Ordering::Relaxed);
         let mut p = l.split('\t');
         let g = match (&web, p.next()) {
-            (Err(_), _) => Got::Failed("Windows không cho đọc trình duyệt".into()),
+            (Err(_), _) => Got::Failed(tr!("Windows không cho đọc trình duyệt", "Windows won't allow reading the browser").into()),
             (Ok(w), Some("R")) => Got::Ready(w.ready()),
             (Ok(w), Some("U")) => w.peek().map_or_else(Got::Failed, Got::Unread),
             (Ok(w), Some("LM")) => w.people().map_or_else(Got::Failed, |(v, f)| Got::People(v, f)),
@@ -1102,7 +1102,7 @@ pub fn serve(test: Option<String>) {
                     (_, f) => Some(Item { path: f.into(), text: None }),
                 }).collect();
                 let files = items.iter().any(|i| i.text.is_none());
-                let g = if to.id.is_empty() || to.name.is_empty() || items.is_empty() { Got::Failed("Thiếu người nhận".into()) }
+                let g = if to.id.is_empty() || to.name.is_empty() || items.is_empty() { Got::Failed(tr!("Thiếu người nhận", "No recipient").into()) }
                 else { w.known(on, &to).and_then(|to| w.send(on, &to, items)).map_or_else(Got::Failed, |_| Got::Sent) };
                 calm = Instant::now() + Duration::from_secs(if files { 20 } else { 5 });
                 g

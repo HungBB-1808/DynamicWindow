@@ -138,9 +138,12 @@ fn pretend(asked: Receiver<Ask>, send: impl Fn(Got) -> bool) {
 /// Bây giờ, theo cách đếm của Windows.
 pub fn now() -> i64 { let t = unsafe { GetSystemTimeAsFileTime() }; ((t.dwHighDateTime as i64) << 32) | t.dwLowDateTime as i64 }
 
+/// Tên tháng tiếng Anh; tháng 12 đứng đầu để tra bằng số dư.
+pub const MONTHS: [&str; 12] = ["December", "January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November"];
+
 /// "Vừa xong", "5 phút", "3 giờ", "2 ngày".
 pub fn ago(at: i64, now: i64) -> String {
-    match (now - at).max(0) / 600_000_000 { 0 => "Vừa xong".into(), m @ 1..60 => format!("{m} phút"), m @ 60..1440 => format!("{} giờ", m / 60), m => format!("{} ngày", m / 1440) }
+    match (now - at).max(0) / 600_000_000 { 0 => tr!("Vừa xong", "Just now").into(), m @ 1..60 => trf!("{m} phút", "{m} min"), m @ 60..1440 => trf!("{} giờ", "{} hr", m / 60), m => trf!("{} ngày", "{} d", m / 1440) }
 }
 
 /// (năm, tháng, ngày) hôm nay.

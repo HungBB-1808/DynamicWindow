@@ -147,5 +147,5 @@ pub fn monitors() -> Vec<(String, String, HMONITOR)> {
         Some((mi.monitorInfo.dwFlags & 1 != 0, r.left, id, format!("{}×{}", r.right - r.left, r.bottom - r.top), m))
     }).collect();
     list.sort_by_key(|m| (!m.0, m.1));
-    list.into_iter().enumerate().map(|(i, m)| (m.2, format!("Màn hình {} ({})", i + 1, m.3), m.4)).collect()
+    list.into_iter().enumerate().map(|(i, m)| (m.2, trf!("Màn hình {} ({})", "Display {} ({})", i + 1, m.3), m.4)).collect()
 }

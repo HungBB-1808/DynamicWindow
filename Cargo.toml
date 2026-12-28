@@ -59,6 +59,7 @@ windows = { version = "0.62.2", features = [
     "Win32_System_Memory",
     "Win32_System_Ole",
     "Win32_System_Power",
+    "Win32_Networking_WinHttp",
     "Win32_System_Registry",
     "Win32_UI_Notifications",
     "Win32_System_SystemInformation",
@@ -88,3 +89,5 @@ lto = true
 codegen-units = 1
 panic = "abort"
 strip = true
+# Không để lộ đường dẫn và tên người dùng của máy build trong file chạy.
+trim-paths = "all"

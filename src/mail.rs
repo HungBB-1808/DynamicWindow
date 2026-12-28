@@ -354,7 +354,7 @@ impl Pages {
                     names.extend(s.tabs.feed(all, looking, test, Instant::now()).into_iter().map(bare));
                     let exe = self.exes.get(&id).map(|_| apps::exe(h)).unwrap_or_default();
                     names.extend(s.counts.feed(all, looking, Instant::now()).into_iter().map(|(name, url, n)| Mail { from: From::Other(name), app: url.into(), logo: exe.clone(),
-                        who: name.into(), text: if n == 1 { "Có 1 tin chưa đọc".into() } else { format!("Có {n} tin chưa đọc") }, at: clock(0), face: None, way: None, old: Vec::new(), new: 0 }));
+                        who: name.into(), text: if n == 1 { tr!("Có 1 tin chưa đọc", "1 unread message").into() } else { trf!("Có {n} tin chưa đọc", "{n} unread messages") }, at: clock(0), face: None, way: None, old: Vec::new(), new: 0 }));
                 }
                 s.due = Some(Instant::now() + Duration::from_millis(match all { None => 10_000, Some(_) if s.tabs.ours.is_empty() => 3000, _ => 900 }));
             }
@@ -703,7 +703,7 @@ impl App {
         let (tell, to, who, app) = (i.acted.0.clone(), self.touch.0 as isize, m.who.clone(), m.app.clone());
         std::thread::spawn(move || unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-            let r = way.go(text.as_deref()).map_err(|e| { log::line(&format!("Ứng dụng không nhận qua thông báo: {e}")); "Ứng dụng không nhận tin trả lời".to_string() });
+            let r = way.go(text.as_deref()).map_err(|e| { log::line(&format!("Ứng dụng không nhận qua thông báo: {e}")); tr!("Ứng dụng không nhận tin trả lời", "The app didn't accept the reply").to_string() });
             let _ = tell.send(if text.is_some() { Act::Replied(who, r.err()) } else { Act::Opened(r.err().map(|_| app)) });
             let _ = PostMessageW(Some(HWND(to as _)), WM_CHAT, WPARAM(0), LPARAM(0));
         });
@@ -725,7 +725,7 @@ impl App {
         let Some(m) = i.list.get(n).cloned() else { return };
         i.reply = None;
         let draft = i.drafts.get(&m.who).cloned().unwrap_or_default();
-        match Reply::open(at, s, &format!("Trả lời {}", m.who), &draft, self.cap.is_some()) {
+        match Reply::open(at, s, &trf!("Trả lời {}", "Reply to {}", m.who), &draft, self.cap.is_some()) {
             Ok(b) => i.reply = Some((b, m)),
             Err(e) => { self.ui.answering = None; log::line(&format!("Không mở được ô trả lời: {e}")); }
         }
@@ -752,14 +752,14 @@ impl App {
             let items = [Item { path: PathBuf::new(), text: Some(text.trim().into()) }];
             self.ask_chat(Asked::Reply(m.who.clone()), |c| c.send(on, &to, &items));
         } else { self.call_app(&m, Some(text.trim().into())); }
-        self.say(SEND, &format!("Đang gửi tới {}…", m.who), false, 70.0);
+        self.say(SEND, &trf!("Đang gửi tới {}…", "Sending to {}…", m.who), false, 70.0);
     }
 
     pub fn replied(&mut self, who: &str, failed: Option<String>) {
         match failed {
             None => {
                 if let Some(i) = &mut self.inbox { i.drafts.remove(who); }
-                self.say(ui::DONE, &format!("Đã gửi tới {who}"), false, 2.6);
+                self.say(ui::DONE, &trf!("Đã gửi tới {who}", "Sent to {who}"), false, 2.6);
             }
             Some(why) => { log::line(&format!("Chưa trả lời được: {why}")); self.say(WARN, &why, true, 7.0); }
         }

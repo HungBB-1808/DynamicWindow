@@ -173,18 +173,18 @@ impl App {
         if stored && share.held.len() > 1 { p.retain(|k| *k != Pick::Open); }
         let cells = p.iter().map(|k| {
             let (label, icon, tint) = match k {
-                Pick::Keep => ("Giữ trên đảo", TRAY, [0.93, 0.56, 0.14]),
-                Pick::Open => ("Mở", "\u{E8E5}", [0.93, 0.56, 0.14]),
-                Pick::Save => ("Lưu về máy", "\u{E896}", [0.18, 0.62, 0.42]),
+                Pick::Keep => (tr!("Giữ trên đảo", "Keep here"), TRAY, [0.93, 0.56, 0.14]),
+                Pick::Open => (tr!("Mở", "Open"), "\u{E8E5}", [0.93, 0.56, 0.14]),
+                Pick::Save => (tr!("Lưu về máy", "Save"), "\u{E896}", [0.18, 0.62, 0.42]),
                 Pick::Messenger => ("Messenger", "\u{E8BD}", [0.42, 0.36, 0.98]),
                 Pick::Zalo => ("Zalo", "", [0.0, 0.41, 1.0]),
                 Pick::Gmail => ("Gmail", "\u{E715}", [0.86, 0.26, 0.22]),
-                Pick::Copy => ("Sao chép", "\u{E8C8}", [0.38, 0.42, 0.50]),
-                Pick::Remove => ("Bỏ ra", "\u{E74D}", [0.38, 0.42, 0.50]),
+                Pick::Copy => (tr!("Sao chép", "Copy"), "\u{E8C8}", [0.38, 0.42, 0.50]),
+                Pick::Remove => (tr!("Bỏ ra", "Remove"), "\u{E74D}", [0.38, 0.42, 0.50]),
             };
             let face = if *k == Pick::Zalo { Face::Word("Zalo".into()) } else { Face::Icon(icon) };
             let mut c = Choice::new(label, face, tint);
-            if *k == Pick::Zalo && share.zalo.is_none() { c.why = Some("Mở cửa sổ Zalo trước đã".into()); }
+            if *k == Pick::Zalo && share.zalo.is_none() { c.why = Some(tr!("Mở cửa sổ Zalo trước đã", "Open the Zalo window first").into()); }
             c
         }).collect();
         share.picks = p;
@@ -223,7 +223,7 @@ impl App {
                 self.close_at = Some(Instant::now() + Duration::from_millis(350));
             }
             shelf::Ev::Drop(x, y, items) => {
-                if items.is_empty() { return self.say(WARN, "Không lấy được nội dung này", true, 3.0); }
+                if items.is_empty() { return self.say(WARN, tr!("Không lấy được nội dung này", "Couldn't get this content"), true, 3.0); }
                 self.point(Some(at(x, y)));
                 let over = self.ui.strip.as_ref().and_then(|s| s.over.filter(|i| s.usable(*i)));
                 let pick = over.and_then(|i| self.share.picks.get(i).copied()).unwrap_or(Pick::Keep);
@@ -245,7 +245,7 @@ impl App {
         if items.is_empty() { return; }
         self.share.chat.send(on, &to, &items);
         self.share.asked.push_back(Asked::Send(items, to.name.clone()));
-        self.say(SEND, &format!("Đang gửi tới {}…", to.name), false, 70.0);
+        self.say(SEND, &trf!("Đang gửi tới {}…", "Sending to {}…", to.name), false, 70.0);
     }
 
     fn act(&mut self, p: Pick) {
@@ -254,7 +254,7 @@ impl App {
         let items = std::mem::take(&mut self.share.held);
         match p {
             Pick::Messenger | Pick::Zalo => {}
-            Pick::Keep => { self.keep(&items); self.say(TRAY, "Đã giữ trên đảo", false, 1.8); }
+            Pick::Keep => { self.keep(&items); self.say(TRAY, tr!("Đã giữ trên đảo", "Kept on the island"), false, 1.8); }
             Pick::Open => {
                 if let Some(i) = items.first() { self.share.shell.ask(Ask::Open(i.path.display().to_string())); }
                 self.set_open(false);
@@ -266,7 +266,7 @@ impl App {
             }
             Pick::Save => {
                 let (tell, to, test, own) = (self.share.saved.0.clone(), self.touch.0 as isize, self.share.test.clone(), [&self.cfg.save_to, &self.cfg.save_files].map(PathBuf::from));
-                self.say(DONE, "Đang lưu…", false, 30.0);
+                self.say(DONE, tr!("Đang lưu…", "Saving…"), false, 30.0);
                 std::thread::spawn(move || {
                     unsafe { let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED); }
                     let _ = tell.send(shelf::save_copies(&items, [&own[0], &own[1]], test.as_deref()));
@@ -276,12 +276,12 @@ impl App {
             Pick::Copy | Pick::Gmail => {
                 if shelf::to_clipboard(self.touch, &items).is_err() {
                     self.keep(&items);
-                    return self.say(WARN, "Không chép được, đã giữ trên đảo", true, 4.0);
+                    return self.say(WARN, tr!("Không chép được, đã giữ trên đảo", "Couldn't copy, kept on the island"), true, 4.0);
                 }
                 if p == Pick::Gmail {
                     self.share.shell.ask(Ask::Open("https://mail.google.com/mail/?view=cm&fs=1&tf=1".into()));
-                    self.say(SEND, "Nhấn Ctrl+V trong thư để đính kèm", false, 9.0);
-                } else { self.say(DONE, "Đã sao chép", false, 1.8); }
+                    self.say(SEND, tr!("Nhấn Ctrl+V trong thư để đính kèm", "Press Ctrl+V in the email to attach"), false, 9.0);
+                } else { self.say(DONE, tr!("Đã sao chép", "Copied"), false, 1.8); }
             }
         }
     }
@@ -290,18 +290,18 @@ impl App {
     fn hand_to_zalo(&mut self, h: HWND) {
         let items = std::mem::take(&mut self.share.held);
         self.keep(&items);
-        if shelf::to_clipboard(self.touch, &items).is_err() { return self.say(WARN, "Không chép được, đã giữ trên đảo", true, 4.0); }
+        if shelf::to_clipboard(self.touch, &items).is_err() { return self.say(WARN, tr!("Không chép được, đã giữ trên đảo", "Couldn't copy, kept on the island"), true, 4.0); }
         dock::focus(h);
-        self.say(SEND, "Chọn người trong Zalo rồi nhấn Ctrl+V", false, 7.0);
+        self.say(SEND, tr!("Chọn người trong Zalo rồi nhấn Ctrl+V", "Pick someone in Zalo, then press Ctrl+V"), false, 7.0);
     }
 
     fn crowd(&self, on: Site) -> &[Person] { self.share.people.get(&on.key()).map_or(&[], |v| v.as_slice()) }
 
     fn pick_person(&mut self, on: Site) {
         self.share.choosing = Some(on);
-        let title = format!("{}: gửi “{}” tới", on.name(), shelf::title(&self.share.held));
+        let title = trf!("{}: gửi “{}” tới", "{}: send “{}” to", on.name(), shelf::title(&self.share.held));
         let known = self.faces(on);
-        self.open_strip(if known.is_empty() { "Đang tìm người nhắn gần đây…".into() } else { title }, known);
+        self.open_strip(if known.is_empty() { tr!("Đang tìm người nhắn gần đây…", "Looking for recent chats…").into() } else { title }, known);
         // Vừa thả xong thì Windows chưa báo chuột đang ở đây; để đủ lâu cho người dùng chọn.
         self.close_at = Some(Instant::now() + Duration::from_secs(12));
         self.share.asked.push_back(Asked::People(on));
@@ -312,7 +312,7 @@ impl App {
         self.crowd(on).iter().map(|p| {
             let face = match self.share.photos.get(&(on.key(), p.id.clone())) { Some(b) => Face::Photo(b.clone()), None => Face::Word(initials(&p.name)) };
             let mut c = Choice::new(&p.name, face, tint(&p.id));
-            if p.twin { c.why = Some("Có người trùng tên, hãy gửi trong Zalo".into()); }
+            if p.twin { c.why = Some(tr!("Có người trùng tên, hãy gửi trong Zalo", "Several people share this name. Send it in Zalo").into()); }
             c
         }).collect()
     }
@@ -381,8 +381,8 @@ impl App {
     pub fn share_poll(&mut self) {
         while let Ok(r) = self.share.saved.1.try_recv() {
             match r {
-                Ok(place) => self.say(DONE, &format!("Đã lưu vào {place}"), false, 2.4),
-                Err(e) => { log::line(&format!("Không lưu được: {e}")); self.say(WARN, "Không lưu được nội dung này", true, 4.0); }
+                Ok(place) => self.say(DONE, &trf!("Đã lưu vào {place}", "Saved to {place}"), false, 2.4),
+                Err(e) => { log::line(&format!("Không lưu được: {e}")); self.say(WARN, tr!("Không lưu được nội dung này", "Couldn't save this"), true, 4.0); }
             }
         }
         while let Some(g) = self.share.shell.next() {
@@ -394,7 +394,7 @@ impl App {
                     self.shelf_changed();
                 }
                 Shown::Folder(Some(p)) => { let mut c = self.cfg.clone(); if self.share.files { c.save_files = p; } else { c.save_to = p; } if let Err(e) = self.apply(c) { log::line(&format!("Không đổi được thư mục lưu: {e}")); } }
-                Shown::Opened(false) => self.say(WARN, "Không mở được", true, 3.0),
+                Shown::Opened(false) => self.say(WARN, tr!("Không mở được", "Couldn't open"), true, 3.0),
                 _ => {}
             }
         }
@@ -403,7 +403,7 @@ impl App {
             if matches!(g, Got::Gone) {
                 log::line("Tiến trình gửi tin dừng giữa chừng");
                 chat::unveil_all();
-                while let Some(a) = self.share.asked.pop_front() { self.answered(a, Got::Failed("Phần gửi tin dừng giữa chừng".into())); }
+                while let Some(a) = self.share.asked.pop_front() { self.answered(a, Got::Failed(tr!("Phần gửi tin dừng giữa chừng", "Sending stopped unexpectedly").into())); }
                 continue;
             }
             if let Some(a) = self.share.asked.pop_front() { self.answered(a, g); }
@@ -420,7 +420,7 @@ impl App {
                 if self.share.choosing.is_some() || !self.opened { return; }
                 let i = self.share.picks.iter().position(|p| *p == Pick::Messenger);
                 if let Some(c) = i.and_then(|i| self.ui.strip.as_mut()?.cell(i)) {
-                    c.why = (!ok).then(|| "Mở Messenger trong trình duyệt trước đã".into());
+                    c.why = (!ok).then(|| tr!("Mở Messenger trong trình duyệt trước đã", "Open Messenger in your browser first").into());
                     self.dirty = true;
                 }
             }
@@ -434,7 +434,7 @@ impl App {
                 }
                 self.share.people.insert(on.key(), v);
                 if self.share.choosing != Some(on) || !self.opened { return; }
-                let (title, faces) = (format!("{}: gửi “{}” tới", on.name(), shelf::title(&self.share.held)), self.faces(on));
+                let (title, faces) = (trf!("{}: gửi “{}” tới", "{}: send “{}” to", on.name(), shelf::title(&self.share.held)), self.faces(on));
                 if let Some(s) = &mut self.ui.strip {
                     s.title = title;
                     // Cùng những người đó thì chỉ thay ảnh, hàng không trượt vào lại từ đầu.
@@ -454,7 +454,7 @@ impl App {
             (Asked::Peek(m), Got::Unread(v)) => self.peeked(m, Ok(v)),
             (Asked::Peek(m), Got::Failed(why)) => self.peeked(m, Err(why)),
             (Asked::Show(Some(url)), Got::Failed(_)) => self.open_path(url),
-            (Asked::Send(_, name), Got::Sent) => self.say(DONE, &format!("Đã gửi tới {name}"), false, 2.6),
+            (Asked::Send(_, name), Got::Sent) => self.say(DONE, &trf!("Đã gửi tới {name}", "Sent to {name}"), false, 2.6),
             (Asked::Send(items, _), Got::Failed(why)) => {
                 log::line(&format!("Chưa gửi được: {why}"));
                 self.keep(&items);
