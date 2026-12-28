@@ -21,13 +21,14 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Windows 10 bản 2004: bản đầu tiên cho ẩn lớp kính khỏi ảnh chụp của chính nó.
 const OLDEST: u32 = 19041;
 
-pub enum Job { Install { quiet: bool }, Remove { quiet: bool } }
+pub enum Job { Install { quiet: bool }, Remove { quiet: bool }, Sweep { pid: u32, quiet: bool } }
 
 pub fn job(first: Option<&OsString>, rest: Option<&OsString>) -> Option<Job> {
     let quiet = rest.is_some_and(|a| a == "--quiet");
     match first {
         Some(a) if a == "--install" => Some(Job::Install { quiet }),
         Some(a) if a == "--uninstall" => Some(Job::Remove { quiet }),
+        Some(a) if a == "--sweep" || a == "--sweep-quiet" => Some(Job::Sweep { pid: rest?.to_str()?.parse().ok()?, quiet: a == "--sweep-quiet" }),
         None if std::env::current_exe().ok().and_then(|e| e.file_name().map(|n| named(&n.to_string_lossy()))) == Some(true) => Some(Job::Install { quiet: false }),
         _ => None,
     }
@@ -39,7 +40,7 @@ pub fn run(j: Job) {
     unsafe { let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED); }
     let place = Place::find();
     words::choose(Config::load(&place.settings).lang);
-    let (quiet, r) = match j { Job::Install { quiet } => (quiet, install(&place, quiet)), Job::Remove { quiet } => (quiet, remove(&place, quiet)) };
+    let (quiet, r) = match j { Job::Install { quiet } => (quiet, install(&place, quiet)), Job::Remove { quiet } => (quiet, remove(&place, quiet)), Job::Sweep { pid, quiet } => (quiet, sweep(&place, pid, quiet)) };
     if let Err(e) = r {
         if !quiet { say(tr!("Chưa làm xong", "Something went wrong"), &e, TD_ERROR_ICON); }
         std::process::exit(1);
@@ -102,13 +103,22 @@ fn remove(p: &Place, quiet: bool) -> Done {
     if !p.test { config::set_autostart(false); }
     let _ = std::fs::remove_file(&p.link);
     unsafe { let _ = RegDeleteTreeW(HKEY_CURRENT_USER, &HSTRING::from(&p.key)); }
-    // Không xoá được file đang chạy, nhưng dời đi thì được. Thư mục tạm do Windows tự dọn.
-    let away = std::env::temp_dir().join(format!("DynamicWindows-{}.old", std::process::id()));
-    if std::env::current_exe().is_ok_and(|e| e.starts_with(&p.dir)) { let _ = std::fs::rename(p.exe(), away); }
-    for f in [EXE, "DynamicWindows.new", "LICENSE.txt", "THIRD-PARTY.txt"] { let _ = std::fs::remove_file(p.dir.join(f)); }
+    if all { let _ = std::fs::remove_dir_all(&p.settings); }
+    // File đang chạy không tự xoá được, mà dời đi thì chỉ được trong cùng ổ đĩa. Nên để một bản sao
+    // trong thư mục tạm, nơi Windows tự dọn, làm nốt sau khi bản này thoát.
+    let temp = std::env::temp_dir();
+    let copy = temp.join(format!("DynamicWindows-{}.exe", std::process::id()));
+    std::env::current_exe().and_then(|me| std::fs::copy(me, &copy)).map_err(|e| e.to_string())?;
+    Command::new(copy).arg(if quiet { "--sweep-quiet" } else { "--sweep" }).arg(std::process::id().to_string()).current_dir(temp).spawn().map(|_| ()).map_err(|e| e.to_string())
+}
+
+/// Phần cuối của việc gỡ, chạy từ bản sao: đợi bản gốc thoát rồi xoá các file đã cài.
+fn sweep(p: &Place, pid: u32, quiet: bool) -> Done {
+    unsafe { if let Ok(h) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) { WaitForSingleObject(h, 10_000); let _ = CloseHandle(h); } }
+    if p.exe().exists() { retry(|| std::fs::remove_file(p.exe()))?; }
+    for f in ["DynamicWindows.new", "LICENSE.txt", "THIRD-PARTY.txt"] { let _ = std::fs::remove_file(p.dir.join(f)); }
     // Chỉ xoá khi đã trống: người dùng có để gì của họ ở đây thì vẫn còn.
     let _ = std::fs::remove_dir(&p.dir);
-    if all { let _ = std::fs::remove_dir_all(&p.settings); }
     if !quiet { say(tr!("Đã gỡ DynamicWindows", "DynamicWindows was uninstalled"), "", TD_INFORMATION_ICON); }
     Ok(())
 }
@@ -216,6 +226,7 @@ mod tests {
         let q = OsString::from("--quiet");
         assert!(matches!(job(Some(&"--uninstall".into()), Some(&q)), Some(Job::Remove { quiet: true })));
         assert!(matches!(job(Some(&"--install".into()), None), Some(Job::Install { quiet: false })));
-        assert!(job(Some(&"--debug".into()), None).is_none());
+        assert!(matches!(job(Some(&"--sweep-quiet".into()), Some(&"42".into())), Some(Job::Sweep { pid: 42, quiet: true })));
+        assert!(job(Some(&"--sweep".into()), None).is_none() && job(Some(&"--debug".into()), None).is_none());
     }
 }

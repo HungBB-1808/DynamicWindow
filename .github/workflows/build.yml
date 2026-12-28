@@ -84,6 +84,8 @@ jobs:
           $run | Stop-Process -Force
           Start-Sleep 2
           Run "$env:DW_SETUP\app\DynamicWindows.exe" '--uninstall --quiet'
+          # Phần xoá file chạy tiếp sau khi lệnh gỡ đã thoát.
+          foreach ($i in 1..20) { if (Test-Path "$env:DW_SETUP\app") { Start-Sleep -Milliseconds 500 } }
           if (Test-Path "$env:DW_SETUP\app") { throw 'Gỡ không sạch' }
 
   release:
