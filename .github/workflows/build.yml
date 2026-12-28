@@ -70,8 +70,10 @@ jobs:
           if ($p.ExitCode) { throw "Cài lỗi, mã $($p.ExitCode)" }
           Start-Sleep 15
           $run = Get-Process DynamicWindows -ErrorAction Ignore
-          Get-Content "$env:DW_SETUP\settings\log.txt" -Encoding utf8 -ErrorAction Ignore
-          if (-not $run) { throw 'Chương trình không còn chạy' }
+          $log = Get-Content "$env:DW_SETUP\settings\log.txt" -Encoding utf8 -ErrorAction Ignore
+          $log
+          # Hộp thoại báo lỗi cũng giữ chương trình sống, nên phải xem cả nhật ký.
+          if (-not $run -or -not ($log -match 'Chạy bản') -or ($log -match 'Dừng vì lỗi|SẬP')) { throw 'Chương trình không chạy được' }
           $run | Format-Table Id, WorkingSet64, TotalProcessorTime
           $run | Stop-Process -Force
           Start-Sleep 2

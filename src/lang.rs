@@ -38,9 +38,16 @@ fn locale(lang: u16, what: u32) -> String {
 
 pub fn tag(lang: u16) -> String { locale(lang, LOCALE_SISO639LANGNAME).to_uppercase() }
 
+/// Windows Server 2022 trả "Tiếng" với dấu sắc tách khỏi chữ ê, vẽ ra bị lệch: ghép lại.
+fn joined(t: &str) -> String {
+    let (w, mut b): (Vec<u16>, _) = (t.encode_utf16().collect(), [0u16; 256]);
+    let n = unsafe { NormalizeString(NormalizationC, &w, Some(&mut b)) };
+    if n > 0 { String::from_utf16_lossy(&b[..n as usize]) } else { t.into() }
+}
+
 /// Tên ngôn ngữ, viết hoa chữ đầu.
 fn name(lang: u16) -> String {
-    let t = locale(lang, LOCALE_SNATIVELANGUAGENAME);
+    let t = joined(&locale(lang, LOCALE_SNATIVELANGUAGENAME));
     let mut c = t.chars();
     c.next().map_or(String::new(), |f| f.to_uppercase().chain(c).collect())
 }
@@ -147,6 +154,7 @@ mod tests {
     fn names_are_short_and_native() {
         assert_eq!((tag(0x0409).as_str(), tag(0x042A).as_str(), tag(0x0411).as_str()), ("EN", "VI", "JA"));
         assert_eq!((name(0x042A).as_str(), name(0x0409).as_str()), ("Tiếng Việt", "English"));
+        assert_eq!((joined("Tiê\u{301}ng Việt").as_str(), joined("").as_str()), ("Tiếng Việt", ""));
         assert_eq!(layout(0x0409_0409), "00000409");
     }
 
