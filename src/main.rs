@@ -1315,6 +1315,8 @@ fn run(debug: Option<PathBuf>, dir: PathBuf) -> Result<()> {
         let cfg = Config::load(&dir);
         if cfg.dock == Bar::Off { taskbar::recover(&dir); }
         if debug.is_none() { config::refresh_autostart(); }
+        // Phải xong trước khi thanh ứng dụng hỏi biểu tượng.
+        if debug.is_none() || std::env::var_os("DW_ICON").is_some() { apps::renew_icon(&dir); }
         let screen = screen(&cfg);
         let view = create_view(&screen, true)?;
         let touch = create_window(WINDOW_EX_STYLE(0), screen.origin, (1, 1))?;

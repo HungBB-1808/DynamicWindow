@@ -178,6 +178,20 @@ unsafe fn name(path: &str) -> Option<String> {
     Some(take(item.GetDisplayName(SIGDN_NORMALDISPLAY).ok()?))
 }
 
+/// Windows giữ biểu tượng cũ của một file chạy kể cả khi file đã bị thay, nên sau khi cập nhật vẫn thấy
+/// logo cũ. File vừa đổi so với lần chạy trước thì bảo Windows đọc lại biểu tượng, một lần thôi.
+pub fn renew_icon(dir: &Path) {
+    let Some(now) = std::env::current_exe().ok().and_then(|p| {
+        let m = std::fs::metadata(&p).ok()?;
+        let at = m.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs();
+        Some(format!("{}\n{at} {}\n", p.display(), m.len()))
+    }) else { return };
+    let file = dir.join("build.txt");
+    if std::fs::read_to_string(&file).is_ok_and(|old| old == now) { return; }
+    unsafe { SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST | SHCNF_FLUSH, None, None); }
+    let _ = std::fs::create_dir_all(dir).and_then(|_| std::fs::write(file, now));
+}
+
 unsafe fn icon(path: &str, px: i32, how: SIIGBF) -> Result<Icon> {
     let item: IShellItemImageFactory = SHCreateItemFromParsingName(&HSTRING::from(path), None)?;
     let bmp = item.GetImage(SIZE { cx: px, cy: px }, how)?;

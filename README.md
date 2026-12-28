@@ -125,7 +125,7 @@ Tắt "Transparency effects" hoặc "Animation effects" trong Cài đặt Window
 
 `--debug <thư mục>` chạy một bản thử riêng: cài đặt, nhật ký và nhịp khung hình (`frames.txt`) nằm trong thư mục đó.
 
-Bản thử không đụng tới taskbar thật, trừ khi đặt biến môi trường `DW_TASKBAR`. `DW_TRAY=1` bật khay phần mềm chạy ngầm và `DW_BLOOM=1` bật hiệu ứng mở cửa sổ, `DW_KEYS=1` cho đón Windows + phím cách trong bản thử.
+Bản thử không đụng tới taskbar thật, trừ khi đặt biến môi trường `DW_TASKBAR`. `DW_TRAY=1` bật khay phần mềm chạy ngầm và `DW_BLOOM=1` bật hiệu ứng mở cửa sổ, `DW_KEYS=1` cho đón Windows + phím cách, `DW_ICON=1` cho báo Windows đọc lại biểu tượng sau khi file chạy đổi.
 
 `assets/icon.ps1` dựng `icon.ico` từ `logo.png`.
 
