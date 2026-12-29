@@ -5,6 +5,7 @@
 //! thành một hình thang. Các dải nối nhau thành cái phễu cong từ cửa sổ xuống biểu tượng. Card đồ hoạ
 //! của Windows làm hết phần vẽ, không chép điểm ảnh nào. Mọi thứ nằm trên một luồng riêng, chỉ thức
 //! khi có cửa sổ mở hoặc thu nhỏ. Không làm được thì thôi hẳn, để hiệu ứng có sẵn của Windows chạy.
+use crate::chat::borrowed;
 use crate::gpu::smooth;
 use crate::log;
 use std::cell::{Cell, RefCell};
@@ -197,7 +198,7 @@ impl Bloom {
     /// Cửa sổ mới. Đang bận với cửa sổ khác thì bỏ qua: hai cửa sổ cùng bay chỉ thêm rối.
     pub fn open(&mut self, hwnd: HWND, icon: RECT, under: HWND) {
         let h = hwnd.0 as isize;
-        if NOW.load(Relaxed) != 0 || self.last.0 == h && self.last.1.elapsed() < Duration::from_secs(2) { return; }
+        if NOW.load(Relaxed) != 0 || borrowed(hwnd) || self.last.0 == h && self.last.1.elapsed() < Duration::from_secs(2) { return; }
         self.last = (h, Instant::now());
         self.send(Job { hwnd, icon, under, way: Way::New, was: None, ready: None });
     }
@@ -207,7 +208,8 @@ impl Bloom {
     pub fn turn(&self, hwnd: HWND, icon: RECT, under: HWND, way: Way, wait: bool) -> bool {
         // Đang bay sẵn thì luồng kia tự thấy cửa sổ đổi ý và quay ngược hình lại.
         if growing(hwnd) { return true; }
-        if NOW.load(Relaxed) != 0 || !main_window(hwnd) { return false; }
+        // Cửa sổ đang được mượn ngầm để gửi tin thì trong suốt, nhưng hình chiếu của nó thì không.
+        if NOW.load(Relaxed) != 0 || !main_window(hwnd) || borrowed(hwnd) { return false; }
         let was = SEEN.with_borrow(|m| m.get(&(hwnd.0 as isize)).copied());
         let (ready, done) = sync_channel(1);
         self.send(Job { hwnd, icon, under, way, was, ready: wait.then_some(ready) }) && (!wait || done.recv_timeout(PATIENCE).is_ok())

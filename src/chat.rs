@@ -307,10 +307,12 @@ impl Veil {
                 SetWindowLongPtrW(h, GWL_EXSTYLE, old | WS_EX_LAYERED.0 as isize);
                 let _ = SetLayeredWindowAttributes(h, COLORREF(0), 0, LWA_ALPHA);
             }
-            if v.folded { let _ = ShowWindow(h, SW_SHOWNOACTIVATE); }
             // Bị che kín thì trang web ngừng cập nhật, nên phải nằm trên cùng. Windows không cho
-            // vượt lên cửa sổ đang được dùng, trừ khi vào hẳn lớp luôn ở trên.
-            let _ = SetWindowPos(h, Some(if raise && marked { HWND_TOPMOST } else { HWND_TOP }), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            // vượt lên cửa sổ đang được dùng, trừ khi vào hẳn lớp luôn ở trên. Lên lớp đó trước rồi mới
+            // mở ra: hiệu ứng cửa sổ của đảo chừa lớp này, nếu không nó chiếu cả cửa sổ trong suốt.
+            let up = || { let _ = SetWindowPos(h, Some(if raise && marked { HWND_TOPMOST } else { HWND_TOP }), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE); };
+            up();
+            if v.folded { let _ = ShowWindow(h, SW_SHOWNOACTIVATE); up(); }
             // Trình duyệt chỉ xét lại mình có bị che không khi có cửa sổ mở, đóng hay thu nhỏ;
             // đổi thứ tự thì nó không biết, và trang bị che thì không cho đọc.
             if marked { NotifyWinEvent(EVENT_SYSTEM_MINIMIZEEND, h, OBJID_WINDOW.0, 0); }
@@ -323,14 +325,11 @@ impl Drop for Veil {
     fn drop(&mut self) {
         let h = self.hwnd;
         unsafe {
+            // Thu nhỏ khi còn ở lớp trên cùng, cũng để hiệu ứng cửa sổ không chạy theo.
+            let ours = GetForegroundWindow() != h;
+            if ours && self.folded { fold(h, self.wide); }
             lower(h);
-            if GetForegroundWindow() != h {
-                if self.folded {
-                    fold(h, self.wide);
-                } else {
-                    sink(h, &self.above);
-                }
-            }
+            if ours && !self.folded { sink(h, &self.above); }
             unveil(h);
         }
     }
@@ -446,7 +445,17 @@ trait Room {
 }
 
 fn focus(room: &impl Room, to: &Person) -> bool {
-    until(2500, || { room.aim(); std::thread::sleep(Duration::from_millis(60)); room.safe(to).then_some(()) }).is_some()
+    until(2500, || {
+        // Khung nhỏ của chính ứng dụng, như lời hỏi của trình duyệt, có thể vừa giành bàn phím.
+        // Cửa sổ khác thì thôi: đó là người dùng tự chuyển đi.
+        unsafe {
+            let (h, now) = (room.hwnd(), GetForegroundWindow());
+            if now != h && !now.is_invalid() && GetAncestor(now, GA_ROOTOWNER) == h { let _ = SetForegroundWindow(h); }
+        }
+        room.aim();
+        std::thread::sleep(Duration::from_millis(60));
+        room.safe(to).then_some(())
+    }).is_some()
 }
 
 fn deliver(room: &mut impl Room, on: Site, owner: HWND, to: &Person, items: &[Item]) -> Res<()> {
@@ -877,7 +886,7 @@ impl Web {
                 let tab = self.find().ok_or_else(|| self.closed())?;
                 self.front(tab.hwnd);
                 let to = self.known(on, to)?;
-                Messenger { web: self, tab, like: None }.enter(&to)
+                Messenger { web: self, tab, like: None, moved: None }.enter(&to)
             }
             Site::Zalo => self.zalo()?.enter(to),
         }
@@ -889,7 +898,7 @@ impl Web {
             Site::Messenger => {
                 let tab = self.find().ok_or_else(|| self.closed())?;
                 self.borrow(tab.hwnd);
-                (tab.hwnd, deliver(&mut Messenger { web: self, tab, like: None }, on, self.owner, to, &items))
+                (tab.hwnd, deliver(&mut Messenger { web: self, tab, like: None, moved: None }, on, self.owner, to, &items))
             }
             Site::Zalo => { let mut z = self.zalo()?; (z.hwnd, deliver(&mut z, on, self.owner, to, &items)) }
         };
@@ -976,21 +985,51 @@ impl Web {
 
 struct Messenger<'a> { web: &'a Web, tab: Tab,
     /// Tên của nút gửi lúc ô còn trống: khi đó nó là nút gửi lượt thích.
-    like: Option<String> }
+    like: Option<String>,
+    /// Mã mà trang tự đổi sang khi mở đúng dòng của người này: có cuộc trò chuyện mang hai mã.
+    moved: Option<String> }
 
 impl Messenger<'_> {
-    fn here(&self, to: &Person) -> bool { thread(&address(&self.tab.doc), self.web.test.as_deref()).as_deref() == Some(&to.id) }
+    fn at(&self) -> Option<String> { thread(&address(&self.tab.doc), self.web.test.as_deref()) }
+    fn here(&self, to: &Person) -> bool { self.at().as_ref() == Some(self.moved.as_ref().unwrap_or(&to.id)) }
+
+    /// Bấm vào dòng của người này rồi chờ trang chuyển sang.
+    fn turn_to(&mut self, to: &Person) -> Res<()> {
+        let (w, old, fail) = (self.web, self.at(), tr!("Không mở được cuộc trò chuyện", "Couldn't open the chat"));
+        let press = || {
+            let link = w.links(&self.tab).into_iter().find(|(id, _)| *id == to.id).ok_or(tr!("Không còn thấy người này trong danh sách", "This person is no longer in the list"))?.1;
+            if invoke(&link) { Ok(()) } else { Err(fail.to_string()) }
+        };
+        press()?;
+        let (from, mut times, mut other) = (Instant::now(), 1, None::<(String, Instant)>);
+        let moved = until(9000, || {
+            let now = self.at();
+            if now.as_ref() == Some(&to.id) { return Some(None); }
+            match now.filter(|n| old.as_ref() != Some(n)) {
+                // Tên ở đầu khung chat vẫn được đối chiếu sau đó, nên chỉ cần tên này là duy nhất.
+                Some(n) => match &other {
+                    Some((o, since)) if *o == n => if since.elapsed() > Duration::from_millis(800) { return Some(Some(n)); },
+                    _ => other = Some((n, Instant::now())),
+                },
+                // Trang vừa mở có thể chưa kịp nhận lần bấm đầu.
+                None if times < 3 && from.elapsed() > Duration::from_millis(2500 * times) => { times += 1; let _ = press(); }
+                None => {}
+            }
+            None
+        }).ok_or(fail)?;
+        if moved.is_some() && w.rows(&self.tab)?.iter().filter(|r| r.who.name == to.name).count() != 1 {
+            return Err(tr!("Không chắc đúng người nên chưa gửi", "Not sent: not sure it's the right person").into());
+        }
+        self.moved = moved;
+        Ok(())
+    }
 }
 
 impl Room for Messenger<'_> {
     fn hwnd(&self) -> HWND { self.tab.hwnd }
     fn enter(&mut self, to: &Person) -> Res<()> {
+        if !self.here(to) { self.turn_to(to)?; }
         let (w, t) = (self.web, &self.tab);
-        if !self.here(to) {
-            let link = w.links(t).into_iter().find(|(id, _)| *id == to.id).ok_or(tr!("Không còn thấy người này trong danh sách", "This person is no longer in the list"))?.1;
-            if !invoke(&link) { return Err(tr!("Không mở được cuộc trò chuyện", "Couldn't open the chat").into()); }
-            until(6000, || self.here(to).then_some(())).ok_or(tr!("Không mở được cuộc trò chuyện", "Couldn't open the chat"))?;
-        }
         // Địa chỉ có thể đổi trước nội dung: chờ tên ở đầu khung chat khớp mới làm tiếp.
         let c = until(6000, || w.composer(t).filter(|(c, r)| w.headed(t, &to.name, c, r))).ok_or(tr!("Không chắc đúng người nên chưa gửi", "Not sent: not sure it's the right person"))?.0;
         if w.foot(t, &c).is_none() { return Err(tr!("Không thấy khung soạn tin", "Couldn't find the message box").into()); }
