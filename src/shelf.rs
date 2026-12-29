@@ -54,6 +54,8 @@ pub enum Ev {
 }
 
 thread_local!(static EVENTS: RefCell<VecDeque<Ev>> = const { RefCell::new(VecDeque::new()) });
+// Việc kéo thả trên thanh ứng dụng có hàng đợi riêng.
+thread_local!(static BAR: RefCell<VecDeque<Ev>> = const { RefCell::new(VecDeque::new()) });
 thread_local! {
     /// Chỗ chuột đang đứng có nhận được không; vòng lặp chính cập nhật.
     pub static ACCEPT: Cell<bool> = const { Cell::new(true) };
@@ -62,8 +64,9 @@ thread_local! {
 }
 
 pub fn next_event() -> Option<Ev> { EVENTS.with_borrow_mut(|q| q.pop_front()) }
-fn push(e: Ev) {
-    EVENTS.with_borrow_mut(|q| match (q.back_mut(), &e) {
+pub fn next_bar() -> Option<Ev> { BAR.with_borrow_mut(|q| q.pop_front()) }
+fn push(bar: bool, e: Ev) {
+    if bar { &BAR } else { &EVENTS }.with_borrow_mut(|q| match (q.back_mut(), &e) {
         (Some(last @ Ev::Over(..)), Ev::Over(..)) => *last = e,
         _ => q.push_back(e),
     });
@@ -321,36 +324,40 @@ fn effect(allowed: DROPEFFECT, ok: bool) -> DROPEFFECT {
 }
 
 #[implement(IDropTarget)]
-struct Target { dir: PathBuf, useful: Cell<bool> }
+struct Target {
+    dir: PathBuf, useful: Cell<bool>,
+    /// Của thanh ứng dụng: chỉ nhận file có thật trên đĩa. Bản tạm bị dọn ở lần chạy sau, mở ra sửa là mất.
+    bar: bool,
+}
 
 impl IDropTarget_Impl for Target_Impl {
     fn DragEnter(&self, d: Ref<IDataObject>, _: MODIFIERKEYS_FLAGS, pt: &POINTL, e: *mut DROPEFFECT) -> Result<()> {
-        let name = if OURS.get() { None } else { d.as_ref().and_then(|d| unsafe { peek(d) }) };
+        let name = if OURS.get() { None } else { d.as_ref().filter(|d| !self.bar || unsafe { !files(d).is_empty() }).and_then(|d| unsafe { peek(d) }) };
         self.useful.set(name.is_some());
         ACCEPT.set(true);
         unsafe { *e = effect(*e, name.is_some()); }
-        if let Some(n) = name { push(Ev::Enter(n)); push(Ev::Over(pt.x, pt.y)); }
+        if let Some(n) = name { push(self.bar, Ev::Enter(n)); push(self.bar, Ev::Over(pt.x, pt.y)); }
         Ok(())
     }
     fn DragOver(&self, _: MODIFIERKEYS_FLAGS, pt: &POINTL, e: *mut DROPEFFECT) -> Result<()> {
         unsafe { *e = effect(*e, self.useful.get() && ACCEPT.get()); }
-        if self.useful.get() { push(Ev::Over(pt.x, pt.y)); }
+        if self.useful.get() { push(self.bar, Ev::Over(pt.x, pt.y)); }
         Ok(())
     }
     fn DragLeave(&self) -> Result<()> {
-        if self.useful.replace(false) { push(Ev::Leave); }
+        if self.useful.replace(false) { push(self.bar, Ev::Leave); }
         Ok(())
     }
     fn Drop(&self, d: Ref<IDataObject>, _: MODIFIERKEYS_FLAGS, pt: &POINTL, e: *mut DROPEFFECT) -> Result<()> {
         let ok = self.useful.replace(false);
         unsafe { *e = effect(*e, ok); }
-        if ok { push(Ev::Drop(pt.x, pt.y, d.as_ref().map(|d| unsafe { take(d, &self.dir) }).unwrap_or_default())); }
+        if ok { push(self.bar, Ev::Drop(pt.x, pt.y, d.as_ref().map(|d| unsafe { take(d, &self.dir) }).unwrap_or_default())); }
         Ok(())
     }
 }
 
-pub fn listen(hwnd: HWND, dir: &Path) -> Result<()> {
-    let t: IDropTarget = Target { dir: dir.into(), useful: Cell::new(false) }.into();
+pub fn listen(hwnd: HWND, dir: &Path, bar: bool) -> Result<()> {
+    let t: IDropTarget = Target { dir: dir.into(), useful: Cell::new(false), bar }.into();
     unsafe { RegisterDragDrop(hwnd, &t) }
 }
 pub fn stop(hwnd: HWND) { unsafe { let _ = RevokeDragDrop(hwnd); } }

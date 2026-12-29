@@ -55,7 +55,7 @@ impl Share {
 
     pub fn new(touch: HWND, dir: &std::path::Path, debug: bool) -> Self {
         let shelf = Shelf::load(dir);
-        if let Err(e) = crate::shelf::listen(touch, shelf.folder()) { log::line(&format!("Không nhận được kéo thả: {e}")); }
+        if let Err(e) = crate::shelf::listen(touch, shelf.folder(), false) { log::line(&format!("Không nhận được kéo thả: {e}")); }
         let host = std::env::var("DW_CHAT_HOST").ok().filter(|_| debug);
         let fake = host.is_some();
         Self {
@@ -347,6 +347,12 @@ impl App {
             Hit::Item(i) => self.share.shelf.items.get(i).cloned().into_iter().collect(),
             _ => self.share.shelf.items.clone(),
         }
+    }
+
+    /// File vừa thả lên biểu tượng Zalo trên thanh: hỏi luôn muốn gửi cho ai.
+    pub fn give_zalo(&mut self, items: Vec<Item>) {
+        self.offer(shelf::title(&items), items);
+        if self.share.zalo.is_some() { self.act(Pick::Zalo); }
     }
 
     /// Bấm vào một mục trên khay: hỏi muốn đưa nó đi đâu.

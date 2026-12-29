@@ -1,8 +1,8 @@
 # Code signing policy · Chính sách ký số
 
-**Status: not signed yet.** Releases up to and including 0.1.2 carry no code signature. This project intends to apply to the [SignPath Foundation](https://signpath.org), which offers free code signing for open source projects. This page describes the rules releases will follow. It will be updated when an application is accepted.
+**Status: not signed yet.** No release so far carries a code signature. This project intends to apply to the [SignPath Foundation](https://signpath.org), which offers free code signing for open source projects. This page describes the rules releases will follow. It will be updated when an application is accepted.
 
-*Tình trạng: chưa ký. Các bản tới 0.1.2 chưa có chữ ký số. Dự án định xin ký miễn phí qua SignPath Foundation; trang này sẽ được cập nhật khi được duyệt.*
+*Tình trạng: chưa ký. Tới nay chưa bản nào có chữ ký số. Dự án định xin ký miễn phí qua SignPath Foundation; trang này sẽ được cập nhật khi được duyệt.*
 
 ## What gets signed
 

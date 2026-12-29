@@ -54,6 +54,8 @@ Bật sẵn, thay cho taskbar của Windows. Trong cài đặt có thể chọn 
 
 - Lấy sẵn các ứng dụng đã ghim trên taskbar, đúng thứ tự. Kéo để đổi chỗ, bấm chuột phải để ghim, bỏ ghim, chọn cửa sổ.
 - Bấm để mở, chuyển tới hoặc thu nhỏ. Bấm chuột giữa để mở thêm cửa sổ.
+- **Xem trước cửa sổ:** rê chuột vào biểu tượng đang mở thì thấy hình sống của từng cửa sổ. Bấm vào hình để chuyển tới, bấm dấu X hoặc bấm chuột giữa để đóng. Hình do Windows chiếu thẳng ra, chương trình không chụp hay lưu lại gì.
+- **Thả file lên biểu tượng** để mở bằng ứng dụng đó. Thả lên File Explorer thì mở thư mục hoặc chỉ ra chỗ của file, thả lên Zalo thì đảo hỏi muốn gửi cho ai. Cầm file dừng gần một giây trên biểu tượng đang mở thì cửa sổ của nó hiện lên để thả thẳng vào trong.
 - Kính lúp: tìm ứng dụng, không cần gõ dấu, hiểu chữ cái đầu (`vsc`) và tên tiếng Việt của ứng dụng có sẵn.
 - Nút mạng, Bluetooth, âm lượng ở bên phải mở **bảng điều khiển nhanh**: bật tắt Wi-Fi và Bluetooth, chỉnh âm lượng và độ sáng, chiếu hình, chụp hình, gọi lại taskbar gốc trong 20 giây. Bấm mũi tên cạnh Wi-Fi hoặc Bluetooth để mở danh sách ngay trong bảng:
   - **Wi-Fi:** xem mạng quanh đây, nối mạng đã lưu, gõ mật khẩu mạng mới, ngắt. Từ Windows 11 24H2, Windows chỉ cho xem các mạng khi quyền Vị trí đang bật; chưa có quyền thì bảng có nút dẫn tới đúng chỗ. Mạng công ty cần tài khoản thì mở phần cài đặt của Windows.
@@ -134,6 +136,7 @@ Tắt "Transparency effects" hoặc "Animation effects" trong Cài đặt Window
 | `src/lang.rs` | Ngôn ngữ và bàn phím đang dùng, đã cài |
 | `src/keys.rs` | Đón Windows + phím cách |
 | `src/icons.rs` | Khay phần mềm chạy ngầm: nhận biểu tượng rồi chuyển tiếp cho Windows |
+| `src/preview.rs` | Bảng xem trước cửa sổ khi rê chuột vào biểu tượng |
 | `src/bloom.rs` | Cửa sổ chảy ra và về biểu tượng |
 | `src/menu.rs` | Menu chuột phải |
 | `src/own.rs` | Cửa sổ Messenger riêng, vô hình |

@@ -8,8 +8,9 @@ use windows::core::{Interface, Result, BOOL, HSTRING, PWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS};
 use windows::Win32::Graphics::Gdi::*;
-use windows::Win32::Storage::EnhancedStorage::{PKEY_AppUserModel_ID, PKEY_FileDescription};
+use windows::Win32::Storage::EnhancedStorage::{PKEY_AppUserModel_ID, PKEY_FileDescription, PKEY_Link_TargetParsingPath};
 use windows::Win32::System::Com::*;
+use windows::Win32::System::Diagnostics::Debug::{SetThreadErrorMode, SEM_FAILCRITICALERRORS, THREAD_ERROR_MODE};
 use windows::Win32::System::Threading::*;
 use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow};
 use windows::Win32::UI::Shell::*;
@@ -43,6 +44,8 @@ pub enum Ask { Pins(PathBuf), Installed, Icon(String, i32),
     /// Hình xem trước của nội dung file, trả lời như Icon.
     Thumb(String, i32),
     Open(String),
+    /// Mở các file bằng ứng dụng có đường dẫn và file chạy này.
+    With(String, String, Vec<PathBuf>),
     /// Cho người dùng chọn một thư mục, bắt đầu từ thư mục này.
     Folder(String) }
 pub enum Got {
@@ -72,6 +75,7 @@ impl Shell {
             Ask::Icon(p, px) => format!("I{px}\t{p}\n"),
             Ask::Thumb(p, px) => format!("T{px}\t{p}\n"),
             Ask::Open(p) => format!("O0\t{p}\n"),
+            Ask::With(p, exe, v) => format!("W0\t{p}\t{exe}{}\n", v.iter().map(|f| format!("\t{}", f.display())).collect::<String>()),
             Ask::Folder(p) => format!("F0\t{p}\n"),
         });
     }
@@ -139,7 +143,8 @@ pub fn serve() {
             match head.as_bytes()[0] {
                 b'P' => Got::Pins(pins(Path::new(arg))),
                 b'L' => Got::Installed(installed().unwrap_or_default()),
-                b'O' => Got::Opened(launch(arg)),
+                b'O' => Got::Opened(launch(arg, "")),
+                b'W' => Got::Opened(open_with(arg)),
                 b'F' => Got::Folder(folder(arg).ok()),
                 k => Got::Icon(arg.into(), name(arg), icon(arg, head[1..].parse().unwrap_or(48), if k == b'T' { SIIGBF_RESIZETOFIT } else { SIIGBF_ICONONLY }).ok()),
             }
@@ -294,13 +299,77 @@ fn worth_listing(name: &str, id: &str) -> bool {
         || [".url", ".txt", ".chm", ".html", ".htm", ".pdf"].iter().any(|e| id.ends_with(e)))
 }
 
-fn launch(path: &str) -> bool {
-    let p = HSTRING::from(path);
+/// Các file thành tham số dòng lệnh. Dấu gạch chéo cuối (gốc ổ đĩa) phải viết đôi, không thì nó nuốt dấu nháy.
+fn quoted(files: &[&str]) -> String {
+    files.iter().map(|f| format!("\"{f}{}\"", if f.ends_with('\\') { "\\" } else { "" })).collect::<Vec<_>>().join(" ")
+}
+
+/// `arg`: đường dẫn ứng dụng, file chạy, rồi các file cần mở, cách nhau bằng dấu tab.
+unsafe fn open_with(arg: &str) -> bool {
+    let mut p = arg.split('\t');
+    let (path, exe) = (p.next().unwrap_or(""), p.next().unwrap_or(""));
+    let files: Vec<&str> = p.collect();
+    let Some(first) = files.first() else { return false };
+    if exe == explorer() {
+        // File Explorer thì mở thư mục, hoặc chỉ ra chỗ của file.
+        return if Path::new(first).is_dir() { launch(first, "") } else { launch(exe, &format!("/select,\"{first}\"")) };
+    }
+    match path.strip_prefix("shell:AppsFolder\\") {
+        // Nhiều file khác loại thì có khi phải đưa từng cái.
+        Some(id) if id.contains('!') => activate(id, &files).is_ok() || files.len() > 1 && files.iter().filter(|f| activate(id, &[**f]).is_ok()).count() > 0,
+        Some(_) => { let exe = if exe.is_empty() { target(path).unwrap_or_default() } else { exe.into() }; !exe.is_empty() && launch(&exe, &quoted(&files)) }
+        None => launch(path, &quoted(&files)),
+    }
+}
+
+/// File chạy của một ứng dụng trong menu Start.
+unsafe fn target(path: &str) -> Option<String> {
+    let item: IShellItem2 = SHCreateItemFromParsingName(&HSTRING::from(path), None).ok()?;
+    item.GetString(&PKEY_Link_TargetParsingPath).ok().map(|s| take(s)).filter(|s| !s.is_empty())
+}
+
+/// Ứng dụng từ Microsoft Store không mở bằng file chạy được, phải nhờ Windows gọi.
+unsafe fn activate(id: &str, files: &[&str]) -> Result<()> {
+    let m: IApplicationActivationManager = CoCreateInstance(&ApplicationActivationManager, None, CLSCTX_LOCAL_SERVER)?;
+    let _ = CoAllowSetForegroundWindow(&m, None);
+    let ids: Vec<_> = files.iter().map(|f| ILCreateFromPathW(&HSTRING::from(*f))).filter(|i| !i.is_null()).collect();
+    let all = SHCreateShellItemArrayFromIDLists(&ids.iter().map(|i| i.cast_const()).collect::<Vec<_>>());
+    for i in ids { ILFree(Some(i)); }
+    let all = all?;
+    if m.ActivateForFile(&HSTRING::from(id), &all, windows::core::w!("open")).is_ok() { return Ok(()); }
+    // Như chọn trong "Mở bằng": tìm đúng ứng dụng này trong những ứng dụng nhận loại file đó.
+    let ext = Path::new(files[0]).extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
+    let list = SHAssocEnumHandlers(&HSTRING::from(ext), ASSOC_FILTER_NONE)?;
+    loop {
+        let mut one = [None];
+        let mut n = 0;
+        if list.Next(&mut one, Some(&mut n)).is_err() || n == 0 { break; }
+        let Some(h) = one[0].take() else { break };
+        let own = h.cast::<IObjectWithAppUserModelID>().and_then(|o| o.GetAppID()).map(|a| take(a));
+        if own.is_ok_and(|o| o.eq_ignore_ascii_case(id)) {
+            let d: IDataObject = all.BindToHandler(None, &BHID_DataObject)?;
+            return h.Invoke(&d);
+        }
+    }
+    Err(E_FAIL.into())
+}
+
+fn launch(path: &str, with: &str) -> bool {
+    let (p, a) = (HSTRING::from(path), HSTRING::from(with));
     let mut i = SHELLEXECUTEINFOW {
-        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32, fMask: SEE_MASK_NOASYNC,
-        lpFile: windows::core::PCWSTR(p.as_ptr()), nShow: SW_SHOWNORMAL.0, ..Default::default()
+        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+        // Đưa file mà không được thì đảo tự báo, không để hộp thoại của Windows đứng chờ.
+        fMask: SEE_MASK_NOASYNC | if with.is_empty() { 0 } else { SEE_MASK_FLAG_NO_UI },
+        lpFile: windows::core::PCWSTR(p.as_ptr()), lpParameters: windows::core::PCWSTR(a.as_ptr()), nShow: SW_SHOWNORMAL.0, ..Default::default()
     };
-    unsafe { ShellExecuteExW(&mut i).is_ok() }
+    unsafe {
+        // File chạy hỏng thì Windows cũng tự hiện hộp thoại, trừ khi luồng này nói trước là không cần.
+        let mut old = THREAD_ERROR_MODE(0);
+        let quiet = !with.is_empty() && SetThreadErrorMode(SEM_FAILCRITICALERRORS, Some(&mut old)).is_ok();
+        let ok = ShellExecuteExW(&mut i).is_ok();
+        if quiet { let _ = SetThreadErrorMode(old, None); }
+        ok
+    }
 }
 
 /// Các cửa sổ của ứng dụng khác đang nằm chồng lên vùng `r`, kèm chỗ của chúng.
@@ -435,6 +504,12 @@ pub fn score(name: &str, q: &str) -> Option<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dropped_files_become_arguments() {
+        assert_eq!(quoted(&[r"C:\Ảnh mèo.png", r"D:\a.txt"]), r#""C:\Ảnh mèo.png" "D:\a.txt""#);
+        assert_eq!(quoted(&[r"D:\"]), r#""D:\\""#);
+    }
 
     #[test]
     fn search_ignores_accents_and_understands_initials() {

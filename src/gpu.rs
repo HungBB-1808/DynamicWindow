@@ -160,7 +160,10 @@ impl Gpu {
         }
     }
 
-    pub fn surface(&self, hwnd: HWND, size: (u32, u32), glass: bool) -> Result<Surface> {
+    pub fn surface(&self, hwnd: HWND, size: (u32, u32), glass: bool) -> Result<Surface> { self.surface_at(hwnd, size, glass, true) }
+
+    /// `top` là false thì chừa lớp trên của cửa sổ cho hình khác nằm đè lên.
+    pub fn surface_at(&self, hwnd: HWND, size: (u32, u32), glass: bool, top: bool) -> Result<Surface> {
         unsafe {
             let desc = DXGI_SWAP_CHAIN_DESC1 {
                 Width: size.0, Height: size.1,
@@ -179,7 +182,7 @@ impl Gpu {
             let waitable = swap.GetFrameLatencyWaitableObject();
 
             let compositor = &self.compositor;
-            let target = compositor.cast::<ICompositorDesktopInterop>()?.CreateDesktopWindowTarget(hwnd, true)?;
+            let target = compositor.cast::<ICompositorDesktopInterop>()?.CreateDesktopWindowTarget(hwnd, top)?;
             let root = compositor.CreateContainerVisual()?;
             let full = Vector2 { X: size.0 as f32, Y: size.1 as f32 };
             let surface = compositor.cast::<ICompositorInterop>()?.CreateCompositionSurfaceForSwapChain(&swap)?;

@@ -33,6 +33,7 @@ mod notes;
 mod origin;
 mod own;
 mod popup;
+mod preview;
 mod quick;
 mod reply;
 mod settings;
@@ -956,6 +957,8 @@ impl App {
             },
             Some(dock::Action::Settings) => self.open_settings(),
             Some(dock::Action::Menu(v)) => self.show_menu(v, true),
+            Some(dock::Action::Zalo(v)) => self.give_zalo(v),
+            Some(dock::Action::Sorry(name)) => self.say(ui::WARN, &trf!("{} không mở được file này", "{} can't open this file", name), true, 3.0),
             Some(dock::Action::Peek) => {
                 if let Some(t) = &mut self.taskbar { t.peek(); }
                 self.peek_until = Some(Instant::now() + PEEK_FOR);
@@ -1414,6 +1417,7 @@ fn run(debug: Option<PathBuf>, dir: PathBuf) -> Result<()> {
             }
             while let Some(e) = EVENTS.with_borrow_mut(|q| q.pop_front()) { app.handle(e)?; }
             while let Some(e) = shelf::next_event() { app.drag_event(e); }
+            while let Some(e) = shelf::next_bar() { let a = app.dock.as_mut().and_then(|d| d.drag_event(e)); app.dock_action(a); }
             app.share_poll();
             app.mail_poll();
             app.update_poll();
@@ -1425,6 +1429,7 @@ fn run(debug: Option<PathBuf>, dir: PathBuf) -> Result<()> {
                 }
             }
             while let Some(e) = quick::next_event() { let a = app.dock.as_mut().and_then(|d| d.panel_event(e)); app.dock_action(a); }
+            while let Some(e) = preview::next_event() { if let Some(d) = &mut app.dock { d.peek_event(e); } }
             while let Some(e) = menu::next_event() {
                 match app.menu.as_mut().and_then(|m| m.0.handle(e)) { Some(menu::Act::Pick(n)) => app.close_menu(Some(n)), Some(menu::Act::Close) => app.close_menu(None), None => {} }
             }
@@ -1444,10 +1449,13 @@ fn run(debug: Option<PathBuf>, dir: PathBuf) -> Result<()> {
             let fast = app.dock.as_ref().and_then(|d| d.panel.as_ref());
             let fresh_fast = fast.is_some_and(|p| p.needs_surface());
             let fast = fast.and_then(|p| p.waitable());
+            let peek = app.dock.as_ref().and_then(|d| d.peek.as_ref());
+            let fresh_peek = peek.is_some_and(|p| p.needs_surface());
+            let peek = peek.and_then(|p| p.waitable());
             let fresh_menu = app.menu.as_ref().is_some_and(|m| m.0.needs_surface());
             let list = app.menu.as_ref().and_then(|m| m.0.waitable());
-            let wait: Vec<HANDLE> = island.into_iter().chain(panel).chain(bar).chain(find).chain(fast).chain(list).collect();
-            let ms = if fresh || fresh_fast || fresh_menu { 0 } else if wait.is_empty() { app.idle_wait() } else { 100 };
+            let wait: Vec<HANDLE> = island.into_iter().chain(panel).chain(bar).chain(find).chain(fast).chain(peek).chain(list).collect();
+            let ms = if fresh || fresh_fast || fresh_peek || fresh_menu { 0 } else if wait.is_empty() { app.idle_wait() } else { 100 };
             let got = MsgWaitForMultipleObjectsEx(if wait.is_empty() { None } else { Some(&wait) }, ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
             // Lệnh chờ chỉ báo một cửa sổ mỗi lần, nên hỏi riêng cửa sổ còn lại. Hết giờ mà
             // chưa thấy tín hiệu thì cứ vẽ, để không bao giờ bị kẹt.
@@ -1471,7 +1479,8 @@ fn run(debug: Option<PathBuf>, dir: PathBuf) -> Result<()> {
                 let bar = if draw_bar { d.frame(&app.gpu, tint, app.motion) } else { Ok(()) };
                 let find = if draw_find { d.launcher_frame(&app.gpu, tint, app.motion, liquid) } else { Ok(()) };
                 let fast = if draw_fast { d.panel_frame(&app.gpu, tint, app.motion, liquid) } else { Ok(()) };
-                if let Err(e) = bar.and(find).and(fast) {
+                let peek = if fresh_peek || ready(peek) { d.peek_frame(&app.gpu, tint, app.motion, liquid) } else { Ok(()) };
+                if let Err(e) = bar.and(find).and(fast).and(peek) {
                     log::line(&format!("Không vẽ được thanh ứng dụng: {e}"));
                     app.rebuild(true)?;
                 }

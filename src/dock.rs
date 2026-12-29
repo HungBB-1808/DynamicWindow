@@ -11,6 +11,8 @@ use crate::launcher::{self, Launcher};
 use crate::log;
 use crate::menu::Item;
 use crate::notes;
+use crate::preview::{self, Preview};
+use crate::shelf;
 use crate::quick::{self, Levels, Page, Panel, Radios, Status};
 use crate::spring::Spring;
 use crate::ui::R;
@@ -45,6 +47,11 @@ const LINGER: Duration = Duration::from_millis(2500);
 /// Bảng đổi ngôn ngữ ở lại bao lâu sau lần bấm cuối.
 const SHUT: Duration = Duration::from_millis(1000);
 const HIDE_AFTER: Duration = Duration::from_millis(450);
+/// Rê chuột trên biểu tượng bao lâu thì mở bảng xem trước, và rời ra bao lâu thì đóng.
+const HOVER: Duration = Duration::from_millis(420);
+const PART: Duration = Duration::from_millis(260);
+/// Cầm file dừng trên biểu tượng bao lâu thì đưa cửa sổ của nó lên, để thả thẳng vào trong.
+const LIFT_UP: Duration = Duration::from_millis(900);
 pub const WM_WORKER: u32 = WM_APP + 20;
 const WM_BAR: u32 = WM_APP + 21;
 const WM_TURN: u32 = WM_APP + 22;
@@ -145,6 +152,8 @@ impl Slot {
     fn tall(&self) -> f32 { if self.kind == Kind::Quick { ICON } else { self.size.x } }
     fn rest(&self) -> f32 { if self.kind == Kind::Line { 1.0 } else if self.kind == Kind::Quick { QUICK } else if self.pinned || !self.wins.is_empty() { ICON } else { 0.0 } }
     fn gap(&self) -> f32 { GAP * (self.size.x / self.rest().max(1.0)).clamp(0.0, 1.0) }
+    /// Đưa file cho Zalo trên dòng lệnh không có tác dụng gì, nên việc này đi đường riêng.
+    fn zalo(&self) -> bool { self.id.exe.ends_with("\\zalo.exe") || self.id.exe.is_empty() && self.name == "Zalo" }
     fn jump(&mut self) { self.hop.to(0.0, 0.42, 0.42); self.hop.v = 190.0; }
 }
 
@@ -163,7 +172,11 @@ fn zoom(d: f32) -> f32 {
 
 pub enum Pic { Wait, Raw(Icon), Ready(Bitmap), None }
 
-pub enum Action { Settings, Peek, Volume(f32), Mute, Bright(u8), Menu(Vec<Item>) }
+pub enum Action { Settings, Peek, Volume(f32), Mute, Bright(u8), Menu(Vec<Item>),
+    /// Hỏi muốn gửi các file này cho ai trong Zalo.
+    Zalo(Vec<shelf::Item>),
+    /// Ứng dụng có tên này không mở được file vừa thả.
+    Sorry(String) }
 
 pub struct Spot { pub mon: RECT, pub scale: f32 }
 
@@ -209,6 +222,16 @@ pub struct Dock {
     pub launcher: Option<Launcher>,
     /// Bảng điều khiển nhanh, chỉ tồn tại khi đang mở.
     pub panel: Option<Panel>,
+    /// Bảng xem trước cửa sổ, cũng chỉ tồn tại khi đang mở.
+    pub peek: Option<Preview>,
+    /// Ứng dụng đang nằm dưới chuột, lúc mở bảng xem trước cho nó, và lúc đóng bảng.
+    aim: Option<String>,
+    aim_at: Option<Instant>,
+    part_at: Option<Instant>,
+    /// Đang có file được kéo ngang qua thanh.
+    carry: bool,
+    /// Ứng dụng vừa được giao file.
+    gave: Option<String>,
     radios: Radios,
     status: Status,
     /// Nơi nhận biểu tượng của các ứng dụng chạy ngầm.
@@ -252,6 +275,7 @@ impl Dock {
                 Ok(s) => s,
                 Err(e) => { let _ = (DestroyWindow(view), DestroyWindow(touch)); return Err(e); }
             };
+            if let Err(e) = shelf::listen(touch, dir, true) { log::line(&format!("Thanh không nhận được kéo thả: {e}")); }
             HOOK.set(RegisterWindowMessageW(w!("SHELLHOOK")));
             let _ = RegisterShellHookWindow(touch);
             let mut shell = Shell::new(touch, WM_WORKER);
@@ -265,7 +289,7 @@ impl Dock {
                 active: GetForegroundWindow(), mouse: None, press: None, hide: Spring::at(1.0), width: Spring::at(200.0), label: Spring::at(0.0), named: 0,
                 full: false, away: false, hide_at: None, refresh_at: None, rest_at: None, placed: Cell::new((0, 0, 0, 0)), launcher: None,
                 glass, until: Instant::now(), look_at: Some(Instant::now()), behind: Vec::new(), read_to: notes::now(), lit: false, asked: None,
-                panel: None, radios: Radios::start(touch, WM_WORKER), status: Status::default(), icons, bloom: None, tongue: Default::default(), turned: None, turns: false, keys: None, shut_at: None, volume: None, bright: None,
+                panel: None, peek: None, aim: None, aim_at: None, part_at: None, carry: false, gave: None, radios: Radios::start(touch, WM_WORKER), status: Status::default(), icons, bloom: None, tongue: Default::default(), turned: None, turns: false, keys: None, shut_at: None, volume: None, bright: None,
                 animating: true, dirty: true, last: Instant::now(), snap: None,
             };
             d.tongues();
@@ -305,6 +329,7 @@ impl Dock {
     /// Lưu khung kế tiếp ra file (chỉ dùng khi thử nghiệm).
     pub fn snap_to(&mut self, p: PathBuf) {
         if let Some(l) = &mut self.launcher { (l.snap, l.dirty) = (Some(p.with_file_name("search.bmp")), true); }
+        if let Some(q) = &mut self.peek { (q.snap, q.dirty) = (Some(p.with_file_name("peek.bmp")), true); }
         if let Some(q) = &mut self.panel { (q.snap, q.dirty) = (Some(p.with_file_name("quick.bmp")), true); }
         self.snap = Some(p);
         self.dirty = true;
@@ -337,7 +362,7 @@ impl Dock {
     pub fn yield_to(&mut self, full: bool, away: bool) {
         if (full, away) == (self.full, self.away) { return; }
         (self.full, self.away) = (full, away);
-        if full || away { (self.launcher, self.panel) = (None, None); self.conceal(); } else if self.auto { self.place(); } else { self.reveal(); }
+        if full || away { (self.launcher, self.panel, self.peek) = (None, None, None); self.conceal(); } else if self.auto { self.place(); } else { self.reveal(); }
     }
 
     pub fn raise(&self) {
@@ -402,11 +427,13 @@ impl Dock {
                 if fresh { self.listen(); self.place(); self.until = Instant::now() + LINGER; }
                 if let Some(i) = self.at(x) { self.named = i; }
                 self.drag(x);
+                self.hover(self.at(x));
                 self.wake();
             }
             Ev::Leave => {
                 if self.press.is_some_and(|p| p.2) { return None; }
                 self.mouse = None;
+                self.hover(None);
                 self.until = Instant::now() + LINGER;
                 self.place();
                 self.wake();
@@ -415,6 +442,7 @@ impl Dock {
             Ev::Down(x) => {
                 let x = self.local(x);
                 self.press = self.at(x).map(|i| (i, x, false));
+                self.unpeek();
                 self.wake();
             }
             Ev::Up(x) => {
@@ -424,7 +452,7 @@ impl Dock {
                 else if self.at(self.local(x)) == Some(i) { self.click(i); }
             }
             Ev::Middle(x) => if let Some(i) = self.at(self.local(x)) {
-                if self.slots[i].kind == Kind::App { self.open(i); }
+                if self.slots[i].kind == Kind::App { self.unpeek(); self.open(i); }
             },
             Ev::Menu(x) => return self.menu(self.at(self.local(x))),
             Ev::Window(code, h) => self.window_event(code, HWND(h as _)),
@@ -439,11 +467,115 @@ impl Dock {
                     (Some(i), _) => i.watch(self.touch, false),
                     _ => {}
                 }
-                while let Some(g) = self.shell.next() { mine = false; self.got(g); }
+                let mut sorry = None;
+                while let Some(g) = self.shell.next() {
+                    mine = false;
+                    if let Got::Opened(ok) = g { sorry = self.gave.take().filter(|_| !ok); }
+                    self.got(g);
+                }
                 if !mine && self.shell.idle() { self.rest_at = Some(Instant::now() + Duration::from_secs(3)); }
+                return sorry.map(Action::Sorry);
             }
         }
         None
+    }
+
+    /// Chuột vừa tới biểu tượng `i`, hoặc rời khỏi thanh. Bảng đang mở sẵn thì trượt sang ngay.
+    fn hover(&mut self, i: Option<usize>) {
+        if self.press.is_some() { return; }
+        let i = i.filter(|i| self.slots[*i].kind == Kind::App && !self.slots[*i].wins.is_empty());
+        let path = i.map(|i| self.slots[i].path.clone());
+        if path.is_some() { self.part_at = None; }
+        if path == self.aim { return; }
+        let open = self.peek.as_ref().is_some_and(|p| !p.leaving());
+        self.aim_at = path.is_some().then(|| Instant::now() + if self.carry { LIFT_UP } else if open { Duration::ZERO } else { HOVER });
+        if path.is_none() && open { self.part_at = Some(Instant::now() + PART); }
+        self.aim = path;
+    }
+
+    /// Cho bảng xem trước đi, và không mở lại tới khi chuột sang biểu tượng khác.
+    fn unpeek(&mut self) {
+        (self.aim_at, self.part_at) = (None, None);
+        if let Some(p) = &mut self.peek { p.leave(); }
+    }
+
+    fn show_peek(&mut self) {
+        self.aim_at = None;
+        if self.carry {
+            if let Some(h) = self.aim.as_ref().and_then(|p| self.slots.iter().find(|s| s.path == *p)).and_then(|s| s.wins.first()) { bring(*h); }
+            return;
+        }
+        if self.launcher.is_some() || self.panel.is_some() || self.asked.is_some() || !self.shown() { return; }
+        let Some(i) = self.aim.as_ref().and_then(|p| self.slots.iter().position(|s| s.kind == Kind::App && s.path == *p && !s.wins.is_empty())) else { return };
+        if self.peek.as_ref().is_some_and(|p| !p.leaving() && p.path == self.slots[i].path) { return; }
+        let (m, s) = (self.spot.mon, self.spot.scale);
+        if self.peek.is_none() {
+            match Preview::open(m, m.bottom - ((BAR + FLOAT + preview::LIFT) * s) as i32, s, self.rest_width()) {
+                Ok(p) => self.peek = Some(p),
+                Err(e) => return log::line(&format!("Không mở được bảng xem trước: {e}")),
+            }
+        }
+        let (c, _) = layout(self.slots.iter().map(|s| (s.rest(), if s.rest() > 0.0 { GAP } else { 0.0 })));
+        let x = (m.left + m.right) / 2 + (c[i] * s * self.fit()) as i32;
+        if let Some(p) = &mut self.peek { p.aim(&self.slots[i].path, x, &self.slots[i].wins); }
+        self.wake();
+    }
+
+    /// File đang được kéo qua thanh, hoặc vừa thả xuống một biểu tượng.
+    pub fn drag_event(&mut self, e: shelf::Ev) -> Option<Action> {
+        match e {
+            shelf::Ev::Enter(_) => { self.carry = true; self.press = None; self.unpeek(); }
+            shelf::Ev::Over(x, _) => {
+                self.hide_at = None;
+                if !self.shown() { self.reveal(); shelf::ACCEPT.set(false); return None; }
+                let x = self.local(x - self.placed.get().0);
+                if self.mouse.replace(x).is_none() { self.place(); self.until = Instant::now() + LINGER; }
+                let i = self.at(x).filter(|i| self.slots[*i].kind == Kind::App);
+                shelf::ACCEPT.set(i.is_some());
+                if let Some(i) = i { self.named = i; }
+                self.hover(i);
+                self.wake();
+            }
+            shelf::Ev::Leave => self.let_go(),
+            shelf::Ev::Drop(x, _, items) => {
+                let i = self.at(self.local(x - self.placed.get().0)).filter(|i| self.slots[*i].kind == Kind::App);
+                self.let_go();
+                let s = &mut self.slots[i?];
+                if items.is_empty() { return None; }
+                if s.zalo() { return Some(Action::Zalo(items)); }
+                s.jump();
+                if s.wins.is_empty() { s.busy = Some(Instant::now() + Duration::from_secs(6)); }
+                self.gave = Some(s.name.clone());
+                self.shell.ask(Ask::With(s.path.clone(), s.id.exe.clone(), items.into_iter().map(|i| i.path).collect()));
+            }
+        }
+        None
+    }
+
+    fn let_go(&mut self) {
+        (self.carry, self.mouse) = (false, None);
+        self.hover(None);
+        self.until = Instant::now() + LINGER;
+        self.place();
+        self.wake();
+        self.maybe_hide();
+    }
+
+    pub fn peek_event(&mut self, e: preview::Ev) {
+        self.part_at = if matches!(e, preview::Ev::Leave) { Some(Instant::now() + PART) } else { None };
+        match self.peek.as_mut().and_then(|p| p.handle(e)) {
+            Some(preview::Act::Pick(h)) => { self.unpeek(); focus(h); }
+            Some(preview::Act::Shut(h)) => unsafe { let _ = PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0)); },
+            None => {}
+        }
+    }
+
+    pub fn peek_frame(&mut self, gpu: &Gpu, tint: f32, motion: bool, liquid: bool) -> Result<()> {
+        self.upload(gpu);
+        let Some(p) = &mut self.peek else { return Ok(()) };
+        p.frame(gpu, &self.pics, tint, motion, liquid)?;
+        if p.gone() { self.peek = None; self.closed(); self.wake(); }
+        Ok(())
     }
 
     /// Có cửa sổ vừa mở, đóng, đổi chỗ, hoặc hình nền vừa đổi: xem lại phía sau thanh có gì.
@@ -512,7 +644,7 @@ impl Dock {
 
     /// Kính lỏng cần nền mới thì theo dõi màn hình; đứng yên thì giữ ảnh cũ và không tốn gì.
     pub fn backdrop(&mut self, gpu: &Gpu, liquid: bool) {
-        let open = self.launcher.is_some() || self.panel.is_some() || self.asked.is_some();
+        let open = self.launcher.is_some() || self.panel.is_some() || self.peek.is_some() || self.asked.is_some();
         let live = self.shown() && (self.mouse.is_some() || open || !self.behind.is_empty() || Instant::now() < self.until);
         let was = self.glass.live();
         self.glass.set(gpu, liquid, live);
@@ -520,12 +652,13 @@ impl Dock {
         if self.glass.poll(gpu) || was && !live { self.dirty = true; }
         if self.glass.turning() && self.shown() { self.wake(); }
         if let Some(p) = &mut self.panel { p.poll(gpu, liquid); }
+        if let Some(p) = &mut self.peek { p.poll(gpu, liquid); }
         if let Some(l) = &mut self.launcher { l.poll(gpu, liquid); }
     }
 
     /// Bao lâu hỏi nền mới một lần: đều tay khi đang dùng, thưa hơn khi chỉ có cửa sổ nằm sau.
     pub fn pace(&self) -> Option<u32> {
-        let busy = self.mouse.is_some() || self.launcher.is_some() || self.panel.is_some() || self.asked.is_some();
+        let busy = self.mouse.is_some() || self.launcher.is_some() || self.panel.is_some() || self.peek.is_some() || self.asked.is_some();
         self.glass.live().then_some(if busy { 16 } else { 33 })
     }
 
@@ -660,6 +793,8 @@ impl Dock {
         for (h, id) in wins {
             if let Some(s) = self.slots.iter_mut().find(|s| s.kind == Kind::App && s.id.same(&id)) {
                 s.wins.push(h);
+                // Ghim bằng mã thì chưa biết file chạy, tới khi thấy cửa sổ của nó.
+                if s.id.exe.is_empty() { s.id.exe = id.exe; }
                 continue;
             }
             let mut s = Slot::new(Kind::App, &apps::title(h), 0.0);
@@ -672,6 +807,9 @@ impl Dock {
         }
         for s in &mut self.slots {
             if s.wins.is_empty() { s.alert = false; } else { s.busy = None; }
+        }
+        if let Some(p) = self.peek.as_mut().filter(|p| !p.leaving()) {
+            match self.slots.iter().find(|s| s.kind == Kind::App && s.path == p.path && !s.wins.is_empty()) { Some(s) => p.update(&s.wins), None => p.leave() }
         }
         self.place();
         self.wake();
@@ -713,7 +851,7 @@ impl Dock {
     }
 
     fn search(&mut self) {
-        self.panel = None;
+        (self.panel, self.peek) = (None, None);
         if self.launcher.take().is_some() { return self.closed(); }
         let m = self.spot.mon;
         let foot = m.bottom - ((BAR + FLOAT + 10.0) * self.spot.scale) as i32;
@@ -757,6 +895,7 @@ impl Dock {
 
     /// Mở bảng mọc lên từ nút thứ `i`.
     fn show_panel(&mut self, i: usize, page: Page, tongues: Vec<Tongue>, icons: Vec<crate::icons::Entry>) {
+        self.peek = None;
         let (m, s) = (self.spot.mon, self.spot.scale);
         let (c, _) = layout(self.slots.iter().map(|s| (s.rest(), if s.rest() > 0.0 { GAP } else { 0.0 })));
         let x = (m.left + m.right) / 2 + (c[i] * s * self.fit()) as i32;
@@ -836,7 +975,7 @@ impl Dock {
     }
 
     fn maybe_hide(&mut self) {
-        if self.auto && self.shown() && self.mouse.is_none() && self.launcher.is_none() && self.panel.is_none() && self.asked.is_none() { self.hide_at = Some(Instant::now() + HIDE_AFTER); }
+        if self.auto && self.shown() && self.mouse.is_none() && self.launcher.is_none() && self.panel.is_none() && self.peek.is_none() && self.asked.is_none() { self.hide_at = Some(Instant::now() + HIDE_AFTER); }
     }
 
     /// Kéo biểu tượng để đổi thứ tự.
@@ -884,7 +1023,7 @@ impl Dock {
             v.push((11, tr!("Cài đặt…", "Settings…").into()));
         }
         self.asked = Some(app.map_or((None, Vec::new()), |s| (Some(s.path.clone()), s.wins.clone())));
-        (self.launcher, self.panel) = (None, None);
+        (self.launcher, self.panel, self.peek, self.aim_at) = (None, None, None, None);
         Some(Action::Menu(v))
     }
 
@@ -925,6 +1064,8 @@ impl Dock {
         let lit = notes::newest() > self.read_to;
         if lit != self.lit { self.lit = lit; self.wake(); }
         if let Some(p) = &mut self.panel { p.settle(); if p.page() == Page::Bell { self.read_to = notes::newest().max(self.read_to); } }
+        if self.aim_at.is_some_and(|t| now >= t) { self.show_peek(); }
+        if self.part_at.is_some_and(|t| now >= t) { self.unpeek(); }
         if self.hide_at.is_some_and(|t| now >= t) { self.conceal(); }
         if self.shut_at.is_some_and(|t| now >= t) {
             // Còn giữ phím Windows thì còn đang chọn.
@@ -934,7 +1075,7 @@ impl Dock {
         }
         if self.rest_at.is_some_and(|t| now >= t) {
             self.rest_at = None;
-            if self.launcher.is_none() && self.panel.is_none() {
+            if self.launcher.is_none() && self.panel.is_none() && self.peek.is_none() {
                 if self.shell.idle() { self.shell.rest(); }
                 return true;
             }
@@ -942,7 +1083,7 @@ impl Dock {
         false
     }
 
-    pub fn deadline(&self) -> Option<Instant> { self.refresh_at.into_iter().chain(self.look_at).chain(self.hide_at).chain(self.rest_at).chain(self.shut_at).chain(self.panel.as_ref().and_then(|p| p.deadline())).min() }
+    pub fn deadline(&self) -> Option<Instant> { self.refresh_at.into_iter().chain(self.look_at).chain(self.hide_at).chain(self.rest_at).chain(self.shut_at).chain(self.aim_at).chain(self.part_at).chain(self.panel.as_ref().and_then(|p| p.deadline())).min() }
 
     pub fn waitable(&self) -> Option<HANDLE> { (self.animating || self.dirty).then_some(self.surface.waitable) }
 
@@ -960,8 +1101,10 @@ impl Dock {
             if s.busy.is_some_and(|b| now < b) { if s.hop.x.abs() < 0.3 && s.hop.v.abs() < 14.0 { s.jump(); } } else { s.busy = None; }
         }
         self.width.to(layout(self.slots.iter().map(|s| (s.size.target, if s.size.target > 0.0 { GAP } else { 0.0 }))).1, 0.24, 0.9);
-        let over = mouse.and_then(|m| self.at(m));
-        self.label.to(if over.is_some() { 1.0 } else { 0.0 }, 0.20, 1.0);
+        let over = mouse.and_then(|m| self.at(m)).filter(|i| !self.carry || self.slots[*i].kind == Kind::App);
+        // Bảng xem trước đã có tên cửa sổ rồi.
+        let peek = self.peek.as_ref().is_some_and(|p| !p.leaving());
+        self.label.to(if over.is_some() && !peek { 1.0 } else { 0.0 }, 0.20, 1.0);
         let mut still = self.glass.step(dt, motion);
         {
             let held = drag;
@@ -1038,11 +1181,12 @@ impl Dock {
         }
         let i = over.unwrap_or(self.named);
         if let Some(s) = self.slots.get(i).filter(|_| self.label.x > 0.01) {
-            let w = g.measure(&s.name, Font::Mid).min(260.0) + 22.0;
+            let name = if !self.carry { s.name.clone() } else if s.zalo() { trf!("Gửi qua {}", "Send with {}", s.name) } else { trf!("Mở bằng {}", "Open with {}", s.name) };
+            let w = g.measure(&name, Font::Mid).min(260.0) + 22.0;
             let r = R { x: mid + c[i] - w / 2.0, y: BAR - FOOT - s.tall() - 38.0 + 4.0 * (1.0 - self.label.x), w, h: 28.0 };
             g.rrect(r, 9.0, [0.07, 0.075, 0.09], 0.93 * self.label.x);
             g.outline(r.inset(0.5), 8.5, 1.0, WHITE, 0.14 * self.label.x);
-            g.text(&s.name, Font::Mid, R { x: r.x + 6.0, w: r.w - 12.0, ..r }, WHITE, 0.95 * self.label.x);
+            g.text(&name, Font::Mid, R { x: r.x + 6.0, w: r.w - 12.0, ..r }, WHITE, 0.95 * self.label.x);
         }
     }
 
@@ -1075,9 +1219,10 @@ impl Dock {
 
 impl Drop for Dock {
     fn drop(&mut self) {
-        (self.launcher, self.panel) = (None, None);
+        (self.launcher, self.panel, self.peek) = (None, None, None);
         unsafe {
             if self.reserve { SHAppBarMessage(ABM_REMOVE, &mut self.bar()); }
+            shelf::stop(self.touch);
             let _ = DeregisterShellHookWindow(self.touch);
             let _ = DestroyWindow(self.touch);
             let _ = DestroyWindow(self.view);
@@ -1099,6 +1244,16 @@ pub fn focus(h: HWND) {
     unsafe {
         if IsIconic(h).as_bool() { turning(h, true); let _ = ShowWindowAsync(h, SW_RESTORE); }
         let _ = SetForegroundWindow(h);
+    }
+}
+
+/// Đưa cửa sổ lên trong lúc chuột còn đang cầm file của ứng dụng khác. Lúc này Windows thường không cho
+/// đổi cửa sổ đang dùng, nên ít nhất cũng phải để nó nằm trên các cửa sổ khác.
+fn bring(h: HWND) {
+    unsafe {
+        focus(h);
+        if GetForegroundWindow() == h || GetWindowLongW(h, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 != 0 { return; }
+        for z in [HWND_TOPMOST, HWND_NOTOPMOST] { let _ = SetWindowPos(h, Some(z), 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_ASYNCWINDOWPOS); }
     }
 }
 

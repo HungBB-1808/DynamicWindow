@@ -280,10 +280,20 @@ fn pump() {
     }
 }
 
-type Project = unsafe extern "system" fn(HWND, HWND, u32, *const DWM_THUMBNAIL_PROPERTIES, *mut c_void, *mut *mut c_void, *mut isize) -> HRESULT;
-type Measure = unsafe extern "system" fn(HWND, BOOL, *mut SIZE) -> HRESULT;
+pub type Project = unsafe extern "system" fn(HWND, HWND, u32, *const DWM_THUMBNAIL_PROPERTIES, *mut c_void, *mut *mut c_void, *mut isize) -> HRESULT;
+pub type Measure = unsafe extern "system" fn(HWND, BOOL, *mut SIZE) -> HRESULT;
 
-/// Bộ đồ nghề để uốn hình cửa sổ. Hai hàm này không có trong tài liệu, nên phải tự tìm theo số.
+/// Hàm chiếu hình sống của một cửa sổ, và hàm hỏi cỡ của hình đó. Cả hai không có trong tài liệu, nên phải
+/// tự tìm theo số.
+pub fn tools() -> Result<(Project, Measure)> {
+    unsafe {
+        let lib = LoadLibraryW(w!("dwmapi.dll"))?;
+        let find = |n: usize| GetProcAddress(lib, PCSTR(n as _)).ok_or_else(windows::core::Error::from_thread);
+        Ok((std::mem::transmute::<unsafe extern "system" fn() -> isize, Project>(find(147)?), std::mem::transmute::<unsafe extern "system" fn() -> isize, Measure>(find(162)?)))
+    }
+}
+
+/// Bộ đồ nghề để uốn hình cửa sổ.
 struct Warp {
     dev: IDCompositionDesktopDevice, project: Project, measure: Measure,
     /// Lớp phủ tạo sẵn và để ẩn: trong lúc Windows thu nhỏ một cửa sổ thì không tạo được cửa sổ nào.
@@ -295,14 +305,8 @@ impl Drop for Warp { fn drop(&mut self) { unsafe { let _ = DestroyWindow(self.sp
 impl Warp {
     fn new() -> Result<Self> {
         unsafe {
-            let lib = LoadLibraryW(w!("dwmapi.dll"))?;
-            let find = |n: usize| GetProcAddress(lib, PCSTR(n as _)).ok_or_else(windows::core::Error::from_thread);
-            Ok(Self {
-                dev: DCompositionCreateDevice3(None::<&windows::core::IUnknown>)?,
-                project: std::mem::transmute::<unsafe extern "system" fn() -> isize, Project>(find(147)?),
-                measure: std::mem::transmute::<unsafe extern "system" fn() -> isize, Measure>(find(162)?),
-                spare: Cell::new(window()?),
-            })
+            let (project, measure) = tools()?;
+            Ok(Self { dev: DCompositionCreateDevice3(None::<&windows::core::IUnknown>)?, project, measure, spare: Cell::new(window()?) })
         }
     }
 
@@ -347,6 +351,7 @@ impl<'a> Stage<'a> {
             let (target, root, fade) = make().inspect_err(|_| { let _ = DestroyWindow(over); })?;
             let mut s = Self { warp, over, _target: target, fade, strips: Vec::new(), size, at: POINT { x: all.left, y: all.top } };
             let n = (size.cy / 20).clamp(24, 64);
+            let (x, y) = rim(j.hwnd);
             for i in 0..n {
                 tick();
                 // Mỗi dải lấn sang dải dưới một chút để không hở khe.
@@ -354,7 +359,7 @@ impl<'a> Stage<'a> {
                 let p = DWM_THUMBNAIL_PROPERTIES {
                     // Cờ cuối cho phép nắn trong không gian ba chiều.
                     dwFlags: DWM_TNP_VISIBLE | DWM_TNP_RECTDESTINATION | DWM_TNP_RECTSOURCE | DWM_TNP_OPACITY | 0x400_0000,
-                    rcDestination: RECT { left: 0, top: 0, right: size.cx, bottom: to - from }, rcSource: RECT { left: 0, top: from, right: size.cx, bottom: to },
+                    rcDestination: RECT { left: 0, top: 0, right: size.cx, bottom: to - from }, rcSource: RECT { left: x, top: y + from, right: x + size.cx, bottom: y + to },
                     opacity: 255, fVisible: true.into(), ..Default::default()
                 };
                 let (mut o, mut id) = (std::ptr::null_mut(), 0);
@@ -411,6 +416,16 @@ fn frame(h: HWND) -> Result<RECT> {
     let mut r = RECT::default();
     unsafe { DwmGetWindowAttribute(h, DWMWA_EXTENDED_FRAME_BOUNDS, (&raw mut r).cast(), std::mem::size_of::<RECT>() as u32)?; }
     Ok(r)
+}
+
+/// Bề dày viền trong suốt bên trái và phía trên. Hình chiếu lấy gốc ở góc ngoài của viền này, nhưng cỡ
+/// thì chỉ tính phần nhìn thấy, nên phải tự dời vào.
+pub fn rim(h: HWND) -> (i32, i32) {
+    let mut all = RECT::default();
+    match (unsafe { GetWindowRect(h, &mut all) }, frame(h)) {
+        (Ok(()), Ok(r)) => ((r.left - all.left).clamp(0, 40), (r.top - all.top).clamp(0, 40)),
+        _ => (0, 0),
+    }
 }
 
 /// Đoán chỗ cửa sổ nằm trước khi thu nhỏ, từ chỗ Windows sẽ trả nó về và cỡ `size` của hình đang có.
@@ -549,6 +564,24 @@ mod tests {
     fn starts_exactly_on_the_window_and_ends_inside_the_icon() {
         assert_eq!((funnel(0.0, 0.0, WIN, ICON), funnel(0.0, 1.0, WIN, ICON)), ((200.0, 1000.0, 100.0), (200.0, 1000.0, 700.0)));
         assert_eq!((funnel(1.0, 0.0, WIN, ICON), funnel(1.0, 1.0, WIN, ICON)), ((500.0, 60.0, 900.0), (500.0, 60.0, 960.0)));
+    }
+
+    /// Đặt hình của cửa sổ tên `DW_BLOOM_WIN` thấp hơn nó đúng 860 điểm ảnh trong hai giây, để đo xem có khớp không.
+    #[test]
+    #[ignore = "cần một cửa sổ thật đang mở"]
+    fn holds_a_picture_below_its_window() {
+        use windows::Win32::UI::HiDpi::*;
+        unsafe {
+            let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            let h = FindWindowW(None, &windows::core::HSTRING::from(std::env::var("DW_BLOOM_WIN").unwrap())).unwrap();
+            let (warp, mut r) = (Warp::new().unwrap(), frame(h).unwrap());
+            (r.top, r.bottom) = (r.top + 860, r.bottom + 860);
+            let j = Job { hwnd: h, icon: RECT { left: 600, top: 1500, right: 660, bottom: 1560 }, under: HWND::default(), way: Way::Away, was: None, ready: None };
+            let s = Stage::new(&warp, &j, r, warp.size(h), &|| {}).unwrap();
+            s.pose(0.0, &r, &j.icon).unwrap();
+            let _ = SetWindowPos(s.over, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+            for _ in 0..200 { pump(); std::thread::sleep(Duration::from_millis(10)); }
+        }
     }
 
     #[test]
