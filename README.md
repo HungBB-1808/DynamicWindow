@@ -2,6 +2,8 @@
 
 # DynamicWindows
 
+**Tiếng Việt** · [English](README.en.md)
+
 Đảo động cho Windows 11, viết bằng Rust, vẽ trực tiếp bằng GPU.
 
 *A liquid glass Dynamic Island and dock for Windows 11, written in Rust. The interface is available in English and Vietnamese.*
@@ -10,7 +12,7 @@
 
 Tải `DynamicWindows-Setup.exe` ở [trang phát hành](https://github.com/HungBB-1808/DynamicWindow/releases/latest) rồi mở nó. Chương trình được cài vào `%LOCALAPPDATA%\Programs\DynamicWindows`, chỉ cho tài khoản của bạn nên không cần quyền quản trị. Cập nhật thì mở file cài mới. Gỡ trong phần **Ứng dụng đã cài đặt** của Windows; lúc gỡ có ô chọn xoá luôn cài đặt và nhật ký.
 
-File cài chưa được ký số nên Windows SmartScreen có thể cảnh báo, và Smart App Control nếu đang bật sẽ chặn. `SHA256SUMS.txt` đi kèm để đối chiếu file tải về.
+File cài chưa được ký số nên Windows SmartScreen có thể cảnh báo, và Smart App Control nếu đang bật sẽ chặn. `SHA256SUMS.txt` đi kèm để đối chiếu file tải về. Xem [chính sách ký số](CODE_SIGNING.md).
 
 Cần Windows 11, hoặc Windows 10 bản 2004 trở lên (chưa thử kỹ trên Windows 10).
 
@@ -28,12 +30,15 @@ Tự build: `cargo run --release`, cần Rust bản `x86_64-pc-windows-gnu` và 
 
 Ngôn ngữ (Tiếng Việt, English), thanh ứng dụng, kiểu kính, kích thước, vị trí, khoảng cách tới mép trên, màn hình hiển thị, bật tắt từng tính năng và tự chạy cùng Windows. Thay đổi có hiệu lực ngay.
 
-Cài đặt và nhật ký lỗi nằm ở `%APPDATA%\DynamicWindows`. Nhật ký (`log.txt`) chỉ ghi sự cố, phiên bản Windows, tên card đồ hoạ và cỡ hiển thị; không ghi tên bài hát hay việc bạn đang làm.
+Cài đặt và nhật ký lỗi nằm ở `%APPDATA%\DynamicWindows`. Nhật ký (`log.txt`) chỉ ghi sự cố, phiên bản Windows, tên card đồ hoạ, cỡ hiển thị và mã của ứng dụng có thông báo được hiện hay bỏ qua; không ghi nội dung tin, tên người hay tên bài hát.
 
-Chương trình không gửi gì của bạn qua mạng. Nó chỉ ra mạng trong hai việc:
+Chương trình không tự gửi gì của bạn qua mạng. Ngoài những thứ bạn chọn gửi, nó chỉ ra mạng trong ba việc:
 
 - mỗi ngày một lần hỏi GitHub số của bản mới nhất, và báo trên đảo nếu có; nó không tự tải hay tự cài. Tắt được ở mục **Báo khi có bản mới**.
-- ô tìm ứng dụng, khi không có kết quả và bạn nhấn Enter, mở trình duyệt để tìm trên Google.
+- ô tìm ứng dụng, khi không có kết quả và bạn nhấn Enter, mở trình duyệt để tìm trên Google;
+- khi có tin Messenger mà trình duyệt chưa được phép báo, mở trang tin nhắn của chính bạn trong một cửa sổ ẩn để đọc. Tắt được ở mục **Tự đọc nội dung tin Messenger**.
+
+Chi tiết ở [chính sách riêng tư](PRIVACY.md).
 
 ## Tính năng
 
@@ -148,6 +153,10 @@ Bản thử không đụng tới taskbar thật, trừ khi đặt biến môi tr
 `.github/workflows/build.yml` build và chạy kiểm thử mỗi lần đẩy mã. Đẩy nhãn `v` cộng với số bản trong `Cargo.toml` (ví dụ `v0.1.1`) thì nó tạo thêm một bản phát hành nháp, chờ bấm Publish.
 
 `assets/icon.ps1` dựng `icon.ico` từ `logo.png`.
+
+## Chính sách ký số (Code signing policy)
+
+Xem [CODE_SIGNING.md](CODE_SIGNING.md).
 
 ## Giấy phép
 

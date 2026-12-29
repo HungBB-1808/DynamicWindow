@@ -73,6 +73,8 @@ fn install(p: &Place, quiet: bool) -> Done {
     if !quiet {
         let title = if had { trf!("Cập nhật lên DynamicWindows {}", "Update to DynamicWindows {}", VERSION) } else { trf!("Cài DynamicWindows {}", "Install DynamicWindows {}", VERSION) };
         let text = trf!("Đảo động và thanh ứng dụng kính lỏng cho Windows.\n\nChỉ cài cho tài khoản của bạn, không cần quyền quản trị:\n{}", "A liquid glass Dynamic Island and dock for Windows.\n\nInstalls for your account only, no administrator rights needed:\n{}", p.dir.display());
+        // Lần đầu thì nói trước những gì sẽ đổi trong Windows.
+        let text = if had { text } else { format!("{text}\n\n{}", tr!("Thanh ứng dụng sẽ thay chỗ taskbar của Windows, và tin nhắn đến được hiện trên đảo. Cả hai tắt được trong Cài đặt. Thoát hoặc gỡ thì taskbar trở lại.", "The dock takes the place of the Windows taskbar, and incoming messages show on the island. You can turn off both in Settings. The taskbar comes back when you quit or uninstall.")) };
         let Some(on) = ask(&title, &text, if had { tr!("Cập nhật", "Update") } else { tr!("Cài đặt", "Install") }, tr!("Tự chạy cùng Windows", "Start with Windows"), auto) else { return Ok(()) };
         auto = on;
     }

@@ -11,7 +11,8 @@ BEGIN
     BEGIN
       VALUE "FileDescription", "DynamicWindows"
       VALUE "ProductName", "DynamicWindows"
-      VALUE "OriginalFilename", "dynamic-windows.exe"
+      VALUE "LegalCopyright", "Copyright (c) 2026 HungBB-1808. MIT License."
+      VALUE "OriginalFilename", "DynamicWindows.exe"
       VALUE "FileVersion", "@VERSION@"
       VALUE "ProductVersion", "@VERSION@"
     END
