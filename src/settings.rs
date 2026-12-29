@@ -21,7 +21,7 @@ const W: f32 = 780.0;
 const H: f32 = 714.0;
 const EDGE: f32 = 24.0;
 const COL: f32 = (W - EDGE * 2.0 - 16.0) / 2.0;
-const ROW: f32 = 48.0;
+const ROW: f32 = 44.0;
 const HEAD: f32 = 34.0;
 const TOP: f32 = 14.0;
 const SYSTEM: f32 = TOP + HEAD + ROW * 7.0 + 12.0;
@@ -55,7 +55,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
-pub enum Item { Glass, Dock, Size, Align, Gap, Monitor, Music, Levels, Timer, Battery, Mail, Peek, Fullscreen, Droplet, Autostart, Log, Bloom, Turn, Save, Files, Lang, Update, Reset }
+pub enum Item { Glass, Dock, Size, Align, Gap, Monitor, Music, Levels, Timer, Battery, Mail, Peek, Fullscreen, Droplet, Autostart, Log, Bloom, Turn, Start, Save, Files, Lang, Update, Reset }
 
 #[derive(Clone, PartialEq, Debug)]
 enum Kind {
@@ -110,10 +110,11 @@ fn rows(c: &Config, f: &Facts) -> Vec<Row> {
         (Item::Log, tr!("Nhật ký lỗi", "Error log"), Button(tr!("Mở thư mục", "Open folder"))),
         (Item::Bloom, tr!("Cửa sổ bung ra từ biểu tượng", "Windows open from their icons"), Toggle(c.bloom)),
         (Item::Turn, tr!("Win + cách qua mọi ngôn ngữ", "Win + Space through all languages"), Toggle(c.turn)),
+        (Item::Start, tr!("Phím Windows mở bảng ứng dụng", "Windows key opens the app panel"), Toggle(c.start)),
+        (Item::Update, tr!("Báo khi có bản mới", "Tell me about updates"), Toggle(c.update)),
         (Item::Save, tr!("Lưu ảnh vào", "Save images to"), folder(&c.save_to, tr!("Ảnh (mặc định)", "Pictures (default)"))),
         (Item::Files, tr!("Lưu file vào", "Save files to"), folder(&c.save_files, tr!("Tải xuống (mặc định)", "Downloads (default)"))),
         (Item::Lang, tr!("Ngôn ngữ", "Language"), Choice(vec![tr!("Tự động", "Auto"), "Tiếng Việt", "English"], match c.lang { Lang::Auto => 0, Lang::Vi => 1, Lang::En => 2 })),
-        (Item::Update, tr!("Báo khi có bản mới", "Tell me about updates"), Toggle(c.update)),
     ];
     let row = |x: f32, y: f32| move |(i, (item, label, kind)): (usize, (Item, &'static str, Kind))|
         Row { item, label, kind, r: R { x, y: y + i as f32 * ROW, w: COL, h: ROW } };
@@ -185,6 +186,7 @@ fn act(item: Item, part: usize, c: &Config, f: &Facts) -> Option<Action> {
         Item::Autostart => return Some(Action::Autostart(!f.autostart)),
         Item::Bloom => n.bloom ^= true,
         Item::Turn => n.turn ^= true,
+        Item::Start => n.start ^= true,
         Item::Lang => n.lang = [Lang::Auto, Lang::Vi, Lang::En][part],
         Item::Update => n.update ^= true,
         Item::Save | Item::Files if part == 0 => return Some(Action::PickFolder { files: item == Item::Files }),
@@ -357,7 +359,7 @@ impl Window {
 
     fn paint(&self, g: &Painter, p: &Palette, rows: &[Row]) {
         g.from_left();
-        for (x, y, n, title) in [(EDGE, TOP, 7.0, tr!("Giao diện", "Appearance")), (EDGE + COL + 16.0, TOP, 7.0, tr!("Hiện trên đảo", "Shown on the island")), (EDGE, SYSTEM, 4.0, tr!("Hệ thống", "System")), (EDGE + COL + 16.0, SYSTEM, 4.0, "")] {
+        for (x, y, n, title) in [(EDGE, TOP, 7.0, tr!("Giao diện", "Appearance")), (EDGE + COL + 16.0, TOP, 7.0, tr!("Hiện trên đảo", "Shown on the island")), (EDGE, SYSTEM, 5.0, tr!("Hệ thống", "System")), (EDGE + COL + 16.0, SYSTEM, 5.0, "")] {
             g.text(title, Font::BodyBold, R { x: x + 4.0, y, w: COL, h: HEAD - 4.0 }, p.text, 0.95);
             g.rrect(R { x, y: y + HEAD, w: COL, h: n * ROW }, 10.0, p.card.0, p.card.1);
         }

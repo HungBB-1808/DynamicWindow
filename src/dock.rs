@@ -1,6 +1,6 @@
 //! Thanh ứng dụng thay cho taskbar. Cùng cách làm với đảo: một cửa sổ chỉ để hiển thị,
 //! một cửa sổ vô hình nhận chuột, và ngủ hẳn khi không có gì chuyển động.
-use crate::apps::{self, Ask, Got, Icon, Id, Shell};
+use crate::apps::{self, Ask, Got, Icon, Id, Pin, Shell};
 use crate::bloom::{self, Bloom, Way};
 use crate::glass::Glass;
 use crate::gpu::{Bitmap, Font, Gpu, Painter, Params, Surface};
@@ -55,12 +55,13 @@ const LIFT_UP: Duration = Duration::from_millis(900);
 pub const WM_WORKER: u32 = WM_APP + 20;
 const WM_BAR: u32 = WM_APP + 21;
 const WM_TURN: u32 = WM_APP + 22;
+const WM_START: u32 = WM_APP + 23;
 
 const WHITE: [f32; 3] = [1.0; 3];
 const AMBER: [f32; 3] = [1.0, 0.72, 0.25];
 
 #[derive(PartialEq)]
-pub enum Ev { Move(i32, i32), Leave, Down(i32), Up(i32), Middle(i32), Menu(i32), Window(u32, isize), Worker, Turn(bool) }
+pub enum Ev { Move(i32, i32), Leave, Down(i32), Up(i32), Middle(i32), Menu(i32), Window(u32, isize), Worker, Turn(bool), Start }
 
 thread_local!(static EVENTS: RefCell<VecDeque<Ev>> = const { RefCell::new(VecDeque::new()) });
 thread_local!(static HOOK: Cell<u32> = const { Cell::new(u32::MAX) });
@@ -104,6 +105,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
         WM_WORKER => push(Ev::Worker),
         WM_TURN => push(Ev::Turn(wp.0 != 0)),
+        WM_START => push(Ev::Start),
         WM_BAR => {}
         _ if msg == HOOK.get() && wp.0 == HOME => {
             // Tài liệu ghi RECT, nhưng Windows thật ra gửi và đọc bốn số 16 bit.
@@ -220,6 +222,10 @@ pub struct Dock {
     /// Menu đang mở cho ứng dụng nào, với các cửa sổ lúc đó.
     asked: Option<(Option<String>, Vec<HWND>)>,
     pub launcher: Option<Launcher>,
+    /// Danh sách ứng dụng của lần mở trước, để lần sau có ngay mà không phải đợi.
+    apps: Vec<Pin>,
+    /// Các ứng dụng ở trang đầu của bảng: giữ sẵn biểu tượng để lần sau mở ra là thấy.
+    front: Vec<String>,
     /// Bảng điều khiển nhanh, chỉ tồn tại khi đang mở.
     pub panel: Option<Panel>,
     /// Bảng xem trước cửa sổ, cũng chỉ tồn tại khi đang mở.
@@ -243,7 +249,9 @@ pub struct Dock {
     /// Vừa đổi sang cách gõ nào bằng phím, và lúc nào: các cửa sổ cần một chút thời gian mới theo kịp.
     turned: Option<(Tongue, Instant)>,
     turns: bool,
-    /// Chỉ có khi máy cài từ ba cách gõ.
+    /// Phím Windows bấm một mình thì mở bảng ứng dụng.
+    start: bool,
+    /// Chỉ có khi cần đón một trong hai việc trên.
     keys: Option<Keys>,
     /// Lúc bảng đổi ngôn ngữ tự đóng.
     shut_at: Option<Instant>,
@@ -280,16 +288,17 @@ impl Dock {
             let _ = RegisterShellHookWindow(touch);
             let mut shell = Shell::new(touch, WM_WORKER);
             shell.ask(Ask::Pins(dir.join("dock.txt")));
-            let slots = vec![Slot::new(Kind::Search, tr!("Tìm ứng dụng", "Search apps"), ICON), Slot::new(Kind::Line, "", 1.0),
+            shell.ask(Ask::Installed);
+            let slots = vec![Slot::new(Kind::Search, tr!("Ứng dụng và nguồn", "Apps and power"), ICON), Slot::new(Kind::Line, "", 1.0),
                 Slot::new(Kind::Tray, tr!("Đang chạy ngầm", "Running in the background"), ICON), Slot::new(Kind::Quick, tr!("Wi-Fi, Bluetooth, âm thanh", "Wi-Fi, Bluetooth, sound"), QUICK), Slot::new(Kind::Bell, tr!("Thông báo và lịch", "Notifications and calendar"), ICON)];
             let at = ((m.left + m.right - size.0) / 2 - m.left, m.bottom - size.1 - m.top);
             let glass = Glass::new(view, RECT { left: at.0, top: at.1, right: at.0 + size.0, bottom: at.1 + size.1 });
             let mut d = Self {
                 view, touch, surface, spot, dir: dir.into(), auto, reserve: false, shell, known: HashMap::new(), slots, pics: HashMap::new(),
                 active: GetForegroundWindow(), mouse: None, press: None, hide: Spring::at(1.0), width: Spring::at(200.0), label: Spring::at(0.0), named: 0,
-                full: false, away: false, hide_at: None, refresh_at: None, rest_at: None, placed: Cell::new((0, 0, 0, 0)), launcher: None,
+                full: false, away: false, hide_at: None, refresh_at: None, rest_at: None, placed: Cell::new((0, 0, 0, 0)), launcher: None, apps: Vec::new(), front: Vec::new(),
                 glass, until: Instant::now(), look_at: Some(Instant::now()), behind: Vec::new(), read_to: notes::now(), lit: false, asked: None,
-                panel: None, peek: None, aim: None, aim_at: None, part_at: None, carry: false, gave: None, radios: Radios::start(touch, WM_WORKER), status: Status::default(), icons, bloom: None, tongue: Default::default(), turned: None, turns: false, keys: None, shut_at: None, volume: None, bright: None,
+                panel: None, peek: None, aim: None, aim_at: None, part_at: None, carry: false, gave: None, radios: Radios::start(touch, WM_WORKER), status: Status::default(), icons, bloom: None, tongue: Default::default(), turned: None, turns: false, start: false, keys: None, shut_at: None, volume: None, bright: None,
                 animating: true, dirty: true, last: Instant::now(), snap: None,
             };
             d.tongues();
@@ -362,6 +371,7 @@ impl Dock {
     pub fn yield_to(&mut self, full: bool, away: bool) {
         if (full, away) == (self.full, self.away) { return; }
         (self.full, self.away) = (full, away);
+        self.tongues();
         if full || away { (self.launcher, self.panel, self.peek) = (None, None, None); self.conceal(); } else if self.auto { self.place(); } else { self.reveal(); }
     }
 
@@ -457,6 +467,7 @@ impl Dock {
             Ev::Menu(x) => return self.menu(self.at(self.local(x))),
             Ev::Window(code, h) => self.window_event(code, HWND(h as _)),
             Ev::Turn(back) => self.turn(back),
+            Ev::Start => { if !self.full && !self.away { self.reveal(); self.search(false); } }
             Ev::Worker => {
                 let mut mine = false;
                 while let Some(r) = self.radios.next() { mine = true; self.radio(r); }
@@ -588,9 +599,12 @@ impl Dock {
     fn tongues(&mut self) {
         self.listen();
         let n = lang::list(self.tongue.0).len();
+        // Đang toàn màn hình, hoặc taskbar thật đang hiện, thì phím Windows là của Windows.
+        let (turn, start) = (n > 2 && self.turns, self.start && !self.full && !self.away);
+        crate::keys::set(turn, start);
         // Bản chạy thử không đụng tới bàn phím của người đang dùng máy, trừ khi được bảo.
         let own = !std::env::args().any(|a| a == "--debug") || std::env::var_os("DW_KEYS").is_some();
-        if n < 3 || !self.turns { self.keys = None; } else if self.keys.is_none() && own { self.keys = Keys::start(self.touch, WM_TURN); }
+        if !turn && !self.start { self.keys = None; } else if self.keys.is_none() && own { self.keys = Keys::start(self.touch, WM_TURN, WM_START); }
         let need = n > 1;
         match self.slots.iter().position(|s| s.kind == Kind::Lang) {
             Some(i) => self.slots[i].pinned = need,
@@ -662,8 +676,8 @@ impl Dock {
         self.glass.live().then_some(if busy { 16 } else { 33 })
     }
 
-    /// Có đón Windows + phím cách không.
-    pub fn set_turn(&mut self, on: bool) { if self.turns != on { self.turns = on; self.tongues(); } }
+    /// Có đón Windows + phím cách không, và có đón phím Windows bấm một mình không.
+    pub fn set_keys(&mut self, turns: bool, start: bool) { if (self.turns, self.start) != (turns, start) { (self.turns, self.start) = (turns, start); self.tongues(); } }
 
     pub fn set_bloom(&mut self, on: bool, motion: bool) {
         self.bloom = if !on || !motion { None } else { self.bloom.take().or_else(|| Some(Bloom::start())) };
@@ -750,7 +764,10 @@ impl Dock {
                 }
                 self.refresh();
             }
-            Got::Installed(v) => if let Some(l) = &mut self.launcher { l.fill(v, &self.dir); },
+            Got::Installed(v) => if v != self.apps || v.is_empty() {
+                self.apps = v.clone();
+                if let Some(l) = &mut self.launcher { l.fill(v, &self.dir); }
+            },
             Got::Opened(true) | Got::Folder(_) => {}
             Got::Opened(false) => {
                 log::line("Không mở được một ứng dụng từ thanh");
@@ -818,7 +835,7 @@ impl Dock {
     fn click(&mut self, i: usize) {
         let s = &self.slots[i];
         match s.kind {
-            Kind::Search => return self.search(),
+            Kind::Search => return self.search(false),
             Kind::Quick => return self.quick(i, Page::Home),
             Kind::Bell => return self.quick(i, Page::Bell),
             Kind::Lang => return self.quick(i, Page::Lang),
@@ -850,13 +867,17 @@ impl Dock {
         self.shell.ask(Ask::Open(path.into()));
     }
 
-    fn search(&mut self) {
+    /// `power`: vào thẳng phần tắt máy.
+    fn search(&mut self, power: bool) {
         (self.panel, self.peek) = (None, None);
         if self.launcher.take().is_some() { return self.closed(); }
         let m = self.spot.mon;
         let foot = m.bottom - ((BAR + FLOAT + 10.0) * self.spot.scale) as i32;
-        match Launcher::open((m.left + m.right) / 2, foot, m, self.spot.scale) {
-            Ok(l) => { self.launcher = Some(l); self.shell.ask(Ask::Installed); }
+        match Launcher::open((m.left + m.right) / 2, foot, m, self.spot.scale, power) {
+            Ok(mut l) => {
+                if !self.apps.is_empty() { l.fill(self.apps.clone(), &self.dir); }
+                self.launcher = Some(l); self.shell.ask(Ask::Installed);
+            }
             Err(e) => log::line(&format!("Không mở được tìm kiếm: {e}")),
         }
     }
@@ -961,6 +982,7 @@ impl Dock {
                 }
                 self.closed();
             }
+            Some(launcher::Action::Power(p)) => { self.launcher = None; self.closed(); crate::power::run(p, self.touch); }
             Some(launcher::Action::Close) => { self.launcher = None; self.closed(); }
             None => {}
         }
@@ -970,7 +992,7 @@ impl Dock {
     fn closed(&mut self) {
         self.rest_at = Some(Instant::now() + Duration::from_secs(1));
         self.maybe_hide();
-        let keep: Vec<&String> = self.slots.iter().map(|s| &s.path).collect();
+        let keep: Vec<&String> = self.slots.iter().map(|s| &s.path).chain(&self.front).collect();
         self.pics.retain(|p, _| keep.contains(&p));
     }
 
@@ -1019,6 +1041,7 @@ impl Dock {
             v.push((2, if s.pinned { tr!("Bỏ ghim", "Unpin") } else { tr!("Ghim vào thanh", "Pin to dock") }.into()));
             if !s.wins.is_empty() { v.push((3, if s.wins.len() > 1 { tr!("Đóng tất cả cửa sổ", "Close all windows") } else { tr!("Đóng cửa sổ", "Close window") }.into())); }
         } else {
+            v.push((12, tr!("Khoá, ngủ, tắt máy…", "Lock, sleep, shut down…").into()));
             v.push((10, tr!("Hiện taskbar Windows trong 20 giây", "Show the Windows taskbar for 20 seconds").into()));
             v.push((11, tr!("Cài đặt…", "Settings…").into()));
         }
@@ -1037,6 +1060,7 @@ impl Dock {
         match (pick.unwrap_or(0), app) {
             (10, _) => return Some(Action::Peek),
             (11, _) => { self.maybe_hide(); return Some(Action::Settings); }
+            (12, _) => { self.search(true); return None; }
             (1, Some(i)) => self.open(i),
             (2, Some(i)) => {
                 self.slots[i].pinned ^= true;
@@ -1209,7 +1233,9 @@ impl Dock {
 
     pub fn launcher_frame(&mut self, gpu: &Gpu, tint: f32, motion: bool, liquid: bool) -> Result<()> {
         let Some(mut l) = self.launcher.take() else { return Ok(()) };
-        for p in l.visible() { self.want(&p); }
+        let now = l.visible();
+        for p in &now { self.want(p); }
+        if l.fresh() { self.front = now; }
         self.upload(gpu);
         let r = l.frame(gpu, &self.pics, tint, motion, liquid);
         self.launcher = Some(l);

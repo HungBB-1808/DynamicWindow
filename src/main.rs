@@ -33,6 +33,7 @@ mod notes;
 mod origin;
 mod own;
 mod popup;
+mod power;
 mod preview;
 mod quick;
 mod reply;
@@ -934,7 +935,7 @@ impl App {
     fn set_bloom(&mut self) {
         // Khi thử nghiệm thì không động tới cửa sổ thật của người dùng, trừ khi được yêu cầu.
         let on = self.cfg.bloom && (self.debug.is_none() || std::env::var_os("DW_BLOOM").is_some());
-        if let Some(d) = &mut self.dock { d.set_bloom(on, self.motion); d.set_turn(self.cfg.turn); }
+        if let Some(d) = &mut self.dock { d.set_bloom(on, self.motion); d.set_keys(self.cfg.turn, self.cfg.start); }
     }
 
     /// Cho thanh ứng dụng biết mức âm lượng và độ sáng hiện giờ.

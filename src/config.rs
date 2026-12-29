@@ -55,6 +55,8 @@ pub struct Config {
     pub save_files: String,
     /// Windows + phím cách đi lần lượt qua mọi ngôn ngữ gõ.
     pub turn: bool,
+    /// Phím Windows mở bảng ứng dụng của mình thay cho menu Start.
+    pub start: bool,
     pub lang: Lang,
     /// Hỏi GitHub mỗi ngày xem có bản mới không.
     pub update: bool,
@@ -63,7 +65,7 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self { glass: Glass::Auto, dock: Dock::Show, size: 100, align: Align::Center, gap: 8, monitor: String::new(),
-            music: true, levels: true, timer: true, battery: true, mail: true, peek: true, fullscreen: true, droplet: true, dropped: false, bloom: true, save_to: String::new(), save_files: String::new(), turn: true, lang: Lang::Auto, update: true }
+            music: true, levels: true, timer: true, battery: true, mail: true, peek: true, fullscreen: true, droplet: true, dropped: false, bloom: true, save_to: String::new(), save_files: String::new(), turn: true, start: true, lang: Lang::Auto, update: true }
     }
 }
 
@@ -97,6 +99,7 @@ impl Config {
                 "save" => c.save_to = v.into(),
                 "files" => c.save_files = v.into(),
                 "turn" => c.turn = flag(c.turn),
+                "start" => c.start = flag(c.start),
                 "lang" => c.lang = match v { "vi" => Lang::Vi, "en" => Lang::En, _ => Lang::Auto },
                 "update" => c.update = flag(c.update),
                 _ => {}
@@ -112,9 +115,9 @@ impl Config {
         let dock = match self.dock { Dock::Off => "off", Dock::Show => "show", Dock::Hide => "hide" };
         let align = match self.align { Align::Left => "left", Align::Center => "center", Align::Right => "right" };
         let lang = match self.lang { Lang::Auto => "auto", Lang::Vi => "vi", Lang::En => "en" };
-        format!("v=2\nglass={glass}\ndock={dock}\nsize={}\nalign={align}\ngap={}\nmonitor={}\nmusic={}\nlevels={}\ntimer={}\nbattery={}\nmail={}\npeek={}\nfullscreen={}\ndroplet={}\ndropped={}\nbloom={}\nsave={}\nfiles={}\nturn={}\nlang={lang}\nupdate={}\n",
+        format!("v=2\nglass={glass}\ndock={dock}\nsize={}\nalign={align}\ngap={}\nmonitor={}\nmusic={}\nlevels={}\ntimer={}\nbattery={}\nmail={}\npeek={}\nfullscreen={}\ndroplet={}\ndropped={}\nbloom={}\nsave={}\nfiles={}\nturn={}\nstart={}\nlang={lang}\nupdate={}\n",
             self.size, self.gap, self.monitor, self.music as u8, self.levels as u8, self.timer as u8, self.battery as u8, self.mail as u8, self.peek as u8, self.fullscreen as u8,
-            self.droplet as u8, self.dropped as u8, self.bloom as u8, self.save_to, self.save_files, self.turn as u8, self.update as u8)
+            self.droplet as u8, self.dropped as u8, self.bloom as u8, self.save_to, self.save_files, self.turn as u8, self.start as u8, self.update as u8)
     }
 
     pub fn load(dir: &Path) -> Self {
@@ -173,7 +176,7 @@ mod tests {
     #[test]
     fn survives_a_round_trip() {
         let c = Config { glass: Glass::Frosted, dock: Dock::Hide, size: 115, align: Align::Right, gap: 3, monitor: r"\\?\DISPLAY#X=1".into(),
-            music: false, levels: false, timer: true, battery: false, mail: false, peek: false, fullscreen: false, droplet: false, dropped: true, bloom: false, save_to: r"D:\Ảnh của tôi = 1".into(), save_files: r"E:\Tệp".into(), turn: false, lang: Lang::En, update: false };
+            music: false, levels: false, timer: true, battery: false, mail: false, peek: false, fullscreen: false, droplet: false, dropped: true, bloom: false, save_to: r"D:\Ảnh của tôi = 1".into(), save_files: r"E:\Tệp".into(), turn: false, start: false, lang: Lang::En, update: false };
         assert_eq!(Config::parse(&c.text()), c);
     }
 

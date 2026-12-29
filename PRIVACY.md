@@ -62,7 +62,7 @@ Dịch vụ bên thứ ba xử lý những gì bạn gửi cho họ theo chính 
 - **Thông báo và tin nhắn**, để hiện trên đảo: thông báo của Windows, cửa sổ báo tin của Zalo và trình duyệt, tiêu đề thẻ, các dòng chưa đọc trên trang Messenger đang mở. Nội dung tin và ảnh đại diện chỉ nằm trong bộ nhớ, không ghi ra đĩa hay nhật ký. Tắt được trong Cài đặt.
 - **Danh sách trò chuyện trong Messenger và Zalo**, khi bạn chọn người để gửi. Không lưu tên.
 - **Phần màn hình phía sau mặt kính**, để bẻ cong. Hình chỉ dùng để vẽ, không lưu.
-- **Bàn phím**, trong hai việc hẹp: Windows + phím cách để đổi ngôn ngữ gõ (tắt được), và lúc đang gửi tin thì đếm xem bạn có gõ phím không. Không bao giờ ghi lại phím nào được nhấn.
+- **Bàn phím**, trong ba việc hẹp: phím Windows bấm một mình để mở bảng ứng dụng (tắt được; chỉ nhớ trong lúc giữ phím đó có bấm thêm gì không), Windows + phím cách để đổi ngôn ngữ gõ (tắt được), và lúc đang gửi tin thì đếm xem bạn có gõ phím không. Không bao giờ ghi lại phím nào được nhấn.
 - **Tên bài hát và ảnh bìa, âm lượng, pin, mạng Wi-Fi, thiết bị Bluetooth, cửa sổ đang mở, ứng dụng đã cài**, để hiện và điều khiển. Mật khẩu Wi-Fi bạn gõ được giao cho Windows, chương trình không giữ lại.
 
 ### Lưu gì

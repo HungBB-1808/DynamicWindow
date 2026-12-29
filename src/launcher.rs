@@ -1,8 +1,9 @@
-//! Ô tìm kiếm và mở ứng dụng. Chỉ tồn tại khi đang mở.
+//! Bảng ứng dụng thay cho menu Start: ô tìm kiếm, các ứng dụng, và nút nguồn. Chỉ tồn tại khi đang mở.
 use crate::apps::{alias, fold, score, Pin};
 use crate::dock::Pic;
 use crate::glass::Glass;
-use crate::gpu::{Font, Gpu, Painter, Params, Surface};
+use crate::gpu::{smooth, Font, Gpu, Painter, Params, Surface};
+use crate::power::{self, Do};
 use crate::spring::Spring;
 use crate::ui::R;
 use std::cell::RefCell;
@@ -25,6 +26,10 @@ const COLS: usize = 6;
 const ROWS: usize = 4;
 const CELL: (f32, f32) = ((W - 2.0 * PAD) / COLS as f32, 90.0);
 const WHITE: [f32; 3] = [1.0; 3];
+/// Bảng co lại còn chừng này khi chọn cách tắt máy.
+const LOW: f32 = 188.0;
+/// Nút nguồn, cạnh ô gõ.
+const PLUG: R = R { x: W - PAD - 44.0, y: PAD, w: 44.0, h: 44.0 };
 
 #[derive(PartialEq)]
 pub enum Ev { Char(char), Key(u16), Move(i32, i32), Click(i32, i32), Wheel(i32), Close }
@@ -49,7 +54,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
     LRESULT(0)
 }
 
-pub enum Action { Open(String), Close }
+pub enum Action { Open(String), Power(Do), Close }
 
 struct App { pin: Pin, key: String, used: u32 }
 
@@ -70,6 +75,13 @@ pub struct Launcher {
     at: (Spring, Spring),
     /// Bỏ qua vị trí chuột có sẵn lúc vừa mở.
     mouse: Option<(i32, i32)>,
+    /// Đang chọn cách tắt máy, các cách có được, và chiều cao hiện giờ của bảng.
+    power: bool,
+    ways: Vec<Do>,
+    way: usize,
+    tall: Spring,
+    /// Chuột đang nằm trên nút nguồn.
+    plug: bool,
     /// Lưu khung kế tiếp ra file (chỉ dùng khi thử nghiệm).
     pub snap: Option<std::path::PathBuf>,
     pub dirty: bool,
@@ -79,7 +91,7 @@ pub struct Launcher {
 
 impl Launcher {
     /// `x` là trục giữa, `foot` là mép dưới của bảng.
-    pub fn open(x: i32, foot: i32, mon: RECT, scale: f32) -> Result<Self> {
+    pub fn open(x: i32, foot: i32, mon: RECT, scale: f32, power: bool) -> Result<Self> {
         unsafe {
             let inst: HINSTANCE = GetModuleHandleW(None)?.into();
             RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(wndproc), hInstance: inst, hCursor: LoadCursorW(None, IDC_ARROW)?, lpszClassName: w!("DynamicWindowsSearch"), ..Default::default() });
@@ -96,7 +108,7 @@ impl Launcher {
             let area = RECT { left: left - mon.left, top: top - mon.top, right: left - mon.left + cw, bottom: top - mon.top + ch };
             Ok(Self {
                 hwnd, surface: None, glass: Glass::new(hwnd, area), scale, query: String::new(), apps: Vec::new(), ready: false, shown: Vec::new(), pick: 0, row: 0,
-                scroll: Spring::at(0.0), open, at: (Spring::at(0.0), Spring::at(0.0)), mouse: None, snap: None, dirty: true, animating: true, last: Instant::now(),
+                scroll: Spring::at(0.0), open, at: (Spring::at(0.0), Spring::at(0.0)), mouse: None, power, ways: power::choices(), way: 0, tall: Spring::at(if power { LOW } else { H }), plug: false, snap: None, dirty: true, animating: true, last: Instant::now(),
             })
         }
     }
@@ -129,14 +141,26 @@ impl Launcher {
         self.dirty = true;
     }
 
+    /// Toạ độ chuột tính từ góc trên bên trái của bảng.
+    fn local(&self, x: i32, y: i32) -> (f32, f32) { (x as f32 / self.scale - EDGE, y as f32 / self.scale - EDGE - (H - self.tall.x)) }
+
+    fn button(&self, i: usize) -> R {
+        let w = (W - 2.0 * PAD) / self.ways.len() as f32;
+        R { x: PAD + i as f32 * w, y: TOP, w, h: LOW - TOP - 14.0 }
+    }
+
+    fn switch(&mut self, power: bool) { (self.power, self.way, self.dirty) = (power, 0, true); }
+
     fn find(&self, x: i32, y: i32) -> Option<usize> {
-        let (x, y) = (x as f32 / self.scale - EDGE, y as f32 / self.scale - EDGE);
+        let (x, y) = self.local(x, y);
+        if self.power { return (0..self.ways.len()).find(|i| self.button(*i).has(x, y)); }
         if !(TOP..TOP + ROWS as f32 * CELL.1).contains(&y) || x < PAD || x >= W - PAD { return None; }
         let i = ((y - TOP) / CELL.1) as usize * COLS + ((x - PAD) / CELL.0) as usize + self.row * COLS;
         (i < self.shown.len()).then_some(i)
     }
 
     fn go(&self) -> Option<Action> {
+        if self.power { return self.ways.get(self.way).map(|w| Action::Power(*w)); }
         if let Some(i) = self.shown.get(self.pick) { return Some(Action::Open(self.apps[*i].pin.path.clone())); }
         let q = self.query.trim();
         if q.is_empty() || !self.ready { return None; }
@@ -149,9 +173,18 @@ impl Launcher {
             Ev::Close => return Some(Action::Close),
             Ev::Char('\u{8}') => { self.query.pop(); self.search(); }
             Ev::Char('\u{7f}') => { self.query.clear(); self.search(); }
-            Ev::Char(c) if !c.is_control() && self.query.chars().count() < 60 => { self.query.push(c); self.search(); }
+            // Gõ chữ là muốn tìm ứng dụng.
+            Ev::Char(c) if !c.is_control() && self.query.chars().count() < 60 => { self.switch(false); self.query.push(c); self.search(); }
             Ev::Char(_) => {}
+            Ev::Key(k) if self.power => match VIRTUAL_KEY(k) {
+                VK_ESCAPE | VK_TAB | VK_UP => self.switch(false),
+                VK_RETURN => return self.go(),
+                VK_RIGHT => (self.way, self.dirty) = ((self.way + 1).min(self.ways.len() - 1), true),
+                VK_LEFT => (self.way, self.dirty) = (self.way.saturating_sub(1), true),
+                _ => {}
+            },
             Ev::Key(k) => match VIRTUAL_KEY(k) {
+                VK_TAB => self.switch(true),
                 VK_ESCAPE => {
                     if self.query.is_empty() { return Some(Action::Close); }
                     self.query.clear();
@@ -165,14 +198,24 @@ impl Launcher {
                 _ => {}
             },
             Ev::Move(x, y) => if self.mouse.replace((x, y)).is_some_and(|m| m != (x, y)) {
-                if let Some(i) = self.find(x, y).filter(|i| *i != self.pick) { self.pick = i; self.dirty = true; }
+                let (dx, dy) = self.local(x, y);
+                let plug = PLUG.has(dx, dy);
+                if plug != self.plug { (self.plug, self.dirty) = (plug, true); }
+                if let Some(i) = self.find(x, y) {
+                    let at = if self.power { &mut self.way } else { &mut self.pick };
+                    if *at != i { (*at, self.dirty) = (i, true); }
+                }
             },
             Ev::Click(x, y) => {
-                let (dx, dy) = (x as f32 / self.scale - EDGE, y as f32 / self.scale - EDGE);
-                if !(0.0..W).contains(&dx) || !(0.0..H).contains(&dy) { return Some(Action::Close); }
-                if let Some(i) = self.find(x, y) { self.pick = i; return self.go(); }
-                if self.shown.is_empty() && dy > TOP { return self.go(); }
+                let (dx, dy) = self.local(x, y);
+                if !(0.0..W).contains(&dx) || !(0.0..self.tall.x).contains(&dy) { return Some(Action::Close); }
+                if PLUG.has(dx, dy) { self.switch(!self.power); return None; }
+                // Bảng còn đang co giãn thì các nút chưa đứng yên: chưa nhận, để không bấm nhầm vào tắt máy.
+                if (self.tall.x - if self.power { LOW } else { H }).abs() > 6.0 { return None; }
+                if let Some(i) = self.find(x, y) { *if self.power { &mut self.way } else { &mut self.pick } = i; return self.go(); }
+                if !self.power && self.shown.is_empty() && dy > TOP { return self.go(); }
             }
+            Ev::Wheel(_) if self.power => {}
             Ev::Wheel(d) => {
                 let last = self.shown.len().div_ceil(COLS).saturating_sub(ROWS);
                 self.row = if d > 0 { self.row.saturating_sub(1) } else { (self.row + 1).min(last) };
@@ -181,6 +224,9 @@ impl Launcher {
         }
         None
     }
+
+    /// Đang đứng ở trang đầu, chưa gõ gì.
+    pub fn fresh(&self) -> bool { self.ready && self.query.is_empty() && self.row == 0 }
 
     /// Biểu tượng cần có để vẽ màn hình hiện tại.
     pub fn visible(&self) -> Vec<String> {
@@ -210,9 +256,10 @@ impl Launcher {
         let c = self.cell(self.pick);
         self.at.0.to(c.x, 0.18, 0.9);
         self.at.1.to(c.y, 0.18, 0.9);
+        self.tall.to(if self.power { LOW } else { H }, 0.34, 0.88);
         self.scroll.to(self.row as f32 * CELL.1, 0.26, 1.0);
         let mut still = self.glass.step(dt, motion);
-        for (s, eps) in [(&mut self.open, 0.002), (&mut self.scroll, 0.1), (&mut self.at.0, 0.1), (&mut self.at.1, 0.1)] {
+        for (s, eps) in [(&mut self.open, 0.002), (&mut self.scroll, 0.1), (&mut self.tall, 0.1), (&mut self.at.0, 0.1), (&mut self.at.1, 0.1)] {
             if motion { s.step(dt); } else { s.snap(); }
             if s.settled(eps) { s.snap(); } else { still = false; }
         }
@@ -221,7 +268,7 @@ impl Launcher {
         let (s, k) = (self.scale, self.surface.as_ref().unwrap());
         let o = self.open.x;
         // Bảng mọc lên từ thanh ứng dụng.
-        let half = [W / 2.0 * s * (0.90 + 0.10 * o), H / 2.0 * s * (0.86 + 0.14 * o)];
+        let half = [W / 2.0 * s * (0.90 + 0.10 * o), self.tall.x / 2.0 * s * (0.86 + 0.14 * o)];
         let p = Params {
             canvas: [k.size.0 as f32, k.size.1 as f32],
             center: [k.size.0 as f32 / 2.0, k.size.1 as f32 - EDGE * s - half[1] + (1.0 - o) * 18.0 * s],
@@ -233,7 +280,26 @@ impl Launcher {
 
     fn paint(&self, g: &Painter, pics: &HashMap<String, Pic>, a: f32) {
         g.centred(W, 1.0);
-        let field = R { x: PAD, y: PAD, w: W - 2.0 * PAD, h: 44.0 };
+        // 0 là đang tìm ứng dụng, 1 là đang chọn cách tắt máy.
+        let k = ((H - self.tall.x) / (H - LOW)).clamp(0.0, 1.0);
+        let (all, low) = (a, a * smooth(0.5, 1.0, k));
+        let lit = if self.power { 0.26 } else if self.plug { 0.20 } else { 0.11 };
+        g.rrect(PLUG, 14.0, WHITE, lit * all);
+        g.text("\u{E7E8}", Font::Icon, PLUG, WHITE, 0.9 * all);
+        if low > 0.01 {
+            g.text(tr!("Nguồn", "Power"), Font::Title, R { x: PAD + 8.0, y: PAD, w: 300.0, h: 44.0 }, WHITE, low);
+            for (i, w) in self.ways.iter().enumerate() {
+                let r = self.button(i);
+                if i == self.way { g.rrect(r.inset(3.0), 16.0, WHITE, 0.14 * low); }
+                let c = R { x: r.x + (r.w - 46.0) / 2.0, y: r.y + 12.0, w: 46.0, h: 46.0 };
+                g.rrect(c, 23.0, WHITE, 0.13 * low);
+                g.text(w.glyph(), Font::IconBig, c, WHITE, 0.95 * low);
+                g.text(w.name(), Font::Mid, R { x: r.x, y: r.y + 64.0, w: r.w, h: 22.0 }, WHITE, 0.92 * low);
+            }
+        }
+        let a = a * (1.0 - smooth(0.0, 0.5, k));
+        if a < 0.01 { return; }
+        let field = R { x: PAD, y: PAD, w: W - 2.0 * PAD - 54.0, h: 44.0 };
         g.rrect(field, 14.0, WHITE, 0.11 * a);
         g.text("\u{E721}", Font::IconSmall, R { x: field.x + 6.0, w: 32.0, ..field }, WHITE, 0.8 * a);
         let line = R { x: field.x + 44.0, w: field.w - 56.0, ..field };
@@ -245,7 +311,7 @@ impl Launcher {
         let caret = if self.query.is_empty() { 0.0 } else { g.measure(&self.query, Font::BodyBold).min(line.w) + 1.5 };
         g.rrect(R { x: line.x + caret - 1.0, y: field.y + 12.0, w: 1.6, h: 20.0 }, 0.8, WHITE, 0.85 * a);
 
-        let grid = R { x: 0.0, y: TOP, w: W, h: ROWS as f32 * CELL.1 };
+        let grid = R { x: 0.0, y: TOP, w: W, h: (ROWS as f32 * CELL.1).min(self.tall.x - TOP - 14.0) };
         if self.shown.is_empty() {
             let t = if !self.ready { tr!("Đang tìm các ứng dụng…", "Looking for apps…").to_string() } else { trf!("Không có ứng dụng nào khớp. Nhấn Enter để tìm “{}” trên web.", "No matching apps. Press Enter to search the web for “{}”.", self.query.trim()) };
             g.text(&t, Font::Mid, R { h: 60.0, ..grid }, WHITE, 0.7 * a);

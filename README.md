@@ -56,7 +56,9 @@ Bật sẵn, thay cho taskbar của Windows. Trong cài đặt có thể chọn 
 - Bấm để mở, chuyển tới hoặc thu nhỏ. Bấm chuột giữa để mở thêm cửa sổ.
 - **Xem trước cửa sổ:** rê chuột vào biểu tượng đang mở thì thấy hình sống của từng cửa sổ. Bấm vào hình để chuyển tới, bấm dấu X hoặc bấm chuột giữa để đóng. Hình do Windows chiếu thẳng ra, chương trình không chụp hay lưu lại gì.
 - **Thả file lên biểu tượng** để mở bằng ứng dụng đó. Thả lên File Explorer thì mở thư mục hoặc chỉ ra chỗ của file, thả lên Zalo thì đảo hỏi muốn gửi cho ai. Cầm file dừng gần một giây trên biểu tượng đang mở thì cửa sổ của nó hiện lên để thả thẳng vào trong.
-- Kính lúp: tìm ứng dụng, không cần gõ dấu, hiểu chữ cái đầu (`vsc`) và tên tiếng Việt của ứng dụng có sẵn.
+- **Phím Windows** mở bảng ứng dụng bằng kính thay cho menu Start, bấm lần nữa để đóng. Các tổ hợp như Windows + E, Windows + L vẫn như cũ, **Ctrl + Esc** vẫn mở menu Start gốc, và tắt được trong cài đặt. Khi có ứng dụng toàn màn hình, hoặc cửa sổ đang dùng chạy quyền quản trị, thì phím này vẫn mở menu Start của Windows.
+- **Nút nguồn** ở góc bảng ứng dụng: khoá, ngủ, đăng xuất, khởi động lại, tắt máy. Dùng được bằng phím: Windows, Tab, mũi tên, Enter. Bấm chuột phải vào chỗ trống trên thanh cũng có. Ứng dụng còn việc chưa lưu thì Windows dừng lại hỏi, không bị ép đóng.
+- Kính lúp mở cùng bảng đó: tìm ứng dụng, không cần gõ dấu, hiểu chữ cái đầu (`vsc`) và tên tiếng Việt của ứng dụng có sẵn.
 - Nút mạng, Bluetooth, âm lượng ở bên phải mở **bảng điều khiển nhanh**: bật tắt Wi-Fi và Bluetooth, chỉnh âm lượng và độ sáng, chiếu hình, chụp hình, gọi lại taskbar gốc trong 20 giây. Bấm mũi tên cạnh Wi-Fi hoặc Bluetooth để mở danh sách ngay trong bảng:
   - **Wi-Fi:** xem mạng quanh đây, nối mạng đã lưu, gõ mật khẩu mạng mới, ngắt. Từ Windows 11 24H2, Windows chỉ cho xem các mạng khi quyền Vị trí đang bật; chưa có quyền thì bảng có nút dẫn tới đúng chỗ. Mạng công ty cần tài khoản thì mở phần cài đặt của Windows.
   - **Bluetooth:** tìm và ghép thiết bị mới, nối hoặc ngắt tai nghe và loa. Chuột, bàn phím, điện thoại tự nối khi được bật lên, Windows không cho ứng dụng ra lệnh nối.
@@ -122,7 +124,8 @@ Tắt "Transparency effects" hoặc "Animation effects" trong Cài đặt Window
 | `src/tray.rs` | Biểu tượng ở khay hệ thống |
 | `src/log.rs` | Nhật ký lỗi |
 | `src/dock.rs` | Thanh ứng dụng |
-| `src/launcher.rs` | Ô tìm ứng dụng |
+| `src/launcher.rs` | Bảng ứng dụng: ô tìm, các ứng dụng, nút nguồn |
+| `src/power.rs` | Khoá, ngủ, đăng xuất, khởi động lại, tắt máy |
 | `src/apps.rs` | Cửa sổ đang mở, ứng dụng đã cài, biểu tượng (tiến trình phụ `--shell`) |
 | `src/share.rs` | Kéo thả: chọn nơi gửi, người nhận |
 | `src/shelf.rs` | Nhận và trả nội dung kéo thả, khay giữ tạm, clipboard |
@@ -134,7 +137,7 @@ Tắt "Transparency effects" hoặc "Animation effects" trong Cài đặt Window
 | `src/quick.rs` | Bảng điều khiển nhanh, trang Wi-Fi, Bluetooth, thông báo và lịch |
 | `src/wifi.rs`, `src/blue.rs`, `src/notes.rs` | Mạng Wi-Fi, thiết bị Bluetooth, thông báo của Windows |
 | `src/lang.rs` | Ngôn ngữ và bàn phím đang dùng, đã cài |
-| `src/keys.rs` | Đón Windows + phím cách |
+| `src/keys.rs` | Đón phím Windows, và Windows + phím cách |
 | `src/icons.rs` | Khay phần mềm chạy ngầm: nhận biểu tượng rồi chuyển tiếp cho Windows |
 | `src/preview.rs` | Bảng xem trước cửa sổ khi rê chuột vào biểu tượng |
 | `src/bloom.rs` | Cửa sổ chảy ra và về biểu tượng |
@@ -151,7 +154,7 @@ Tắt "Transparency effects" hoặc "Animation effects" trong Cài đặt Window
 
 `--debug <thư mục>` chạy một bản thử riêng: cài đặt, nhật ký và nhịp khung hình (`frames.txt`) nằm trong thư mục đó.
 
-Bản thử không đụng tới taskbar thật, trừ khi đặt biến môi trường `DW_TASKBAR`. `DW_TRAY=1` bật khay phần mềm chạy ngầm và `DW_BLOOM=1` bật hiệu ứng mở cửa sổ, `DW_KEYS=1` cho đón Windows + phím cách, `DW_ICON=1` cho báo Windows đọc lại biểu tượng sau khi file chạy đổi. `DW_UPDATE=<cổng>/<đường dẫn>` hỏi bản mới từ một máy chủ giả trên máy này. `DW_SETUP=<thư mục>` cài thử vào thư mục đó.
+Bản thử không đụng tới taskbar thật, trừ khi đặt biến môi trường `DW_TASKBAR`. `DW_TRAY=1` bật khay phần mềm chạy ngầm và `DW_BLOOM=1` bật hiệu ứng mở cửa sổ, `DW_KEYS=1` cho đón phím Windows và Windows + phím cách, `DW_POWER=1` cho nút nguồn làm thật (không có thì chỉ ghi nhật ký), `DW_ICON=1` cho báo Windows đọc lại biểu tượng sau khi file chạy đổi. `DW_UPDATE=<cổng>/<đường dẫn>` hỏi bản mới từ một máy chủ giả trên máy này. `DW_SETUP=<thư mục>` cài thử vào thư mục đó.
 
 `.github/workflows/build.yml` build và chạy kiểm thử mỗi lần đẩy mã. Đẩy nhãn `v` cộng với số bản trong `Cargo.toml` (ví dụ `v0.1.1`) thì nó tạo thêm một bản phát hành nháp, chờ bấm Publish.
 
