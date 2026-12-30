@@ -109,9 +109,11 @@ impl Gpu {
             let (adapter, output) = find_output(mon)?;
             let (mut dev, mut ctx) = (None, None);
             D3D11CreateDevice(&adapter, D3D_DRIVER_TYPE_UNKNOWN, HMODULE::default(),
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_SINGLETHREADED | D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS,
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS,
                 Some(&[D3D_FEATURE_LEVEL_11_0]), D3D11_SDK_VERSION, Some(&mut dev), None, Some(&mut ctx))?;
             let (dev, ctx) = (dev.unwrap(), ctx.unwrap());
+            // Khung nền được trả lại từ một luồng khác.
+            let _ = ctx.cast::<ID3D11Multithread>()?.SetMultithreadProtected(true);
             let dxgi: IDXGIDevice = dev.cast()?;
 
             let factory: IDXGIFactory2 = adapter.GetParent()?;

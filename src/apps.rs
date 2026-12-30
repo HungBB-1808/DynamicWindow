@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use crate::helper::{get, get_num, get_text, put, From, Helper};
 use std::io::{BufWriter, Read, Write};
+use std::sync::mpsc::{channel, Receiver, Sender};
 use windows::core::{Interface, Result, BOOL, HSTRING, PWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS};
@@ -405,6 +406,40 @@ pub fn windows(known: &mut HashMap<isize, Id>) -> Vec<(HWND, Id)> {
     unsafe { let _ = EnumWindows(Some(each), LPARAM(&raw mut v as isize)); }
     known.retain(|k, _| v.iter().any(|h| h.0 as isize == *k));
     v.into_iter().map(|h| (h, known.entry(h.0 as isize).or_insert_with(|| unsafe { identify(h) }).clone())).collect()
+}
+
+/// Liệt kê cửa sổ trên một luồng riêng: có ứng dụng đang bận thì Windows trả lời chậm, có khi cả trăm mili
+/// giây, mà luồng chính thì phải vẽ đều.
+pub struct Lister { ask: Sender<()>, got: Receiver<Vec<(isize, Id)>>,
+    /// Đang có một lượt chạy dở, và có ai hỏi thêm trong lúc đó không.
+    busy: bool, more: bool }
+
+impl Lister {
+    pub fn start(tell: HWND, msg: u32) -> Self {
+        let ((ask, asked), (give, got), tell) = (channel::<()>(), channel(), tell.0 as isize);
+        let _ = std::thread::Builder::new().stack_size(256 << 10).spawn(move || {
+            unsafe { let _ = CoInitializeEx(None, COINIT_MULTITHREADED); }
+            let mut known = HashMap::new();
+            for () in asked {
+                let v = windows(&mut known).into_iter().map(|(h, id)| (h.0 as isize, id)).collect();
+                if give.send(v).is_err() { return; }
+                unsafe { let _ = PostMessageW(Some(HWND(tell as _)), msg, WPARAM(0), LPARAM(0)); }
+            }
+        });
+        Self { ask, got, busy: false, more: false }
+    }
+
+    pub fn ask(&mut self) {
+        if self.busy { self.more = true; } else { self.busy = self.ask.send(()).is_ok(); }
+    }
+
+    /// Danh sách vừa có. Trong lúc đó có người hỏi nữa thì chạy thêm một lượt.
+    pub fn next(&mut self) -> Option<Vec<(HWND, Id)>> {
+        let v = self.got.try_recv().ok()?;
+        self.busy = false;
+        if std::mem::take(&mut self.more) { self.ask(); }
+        Some(v.into_iter().map(|(h, id)| (HWND(h as _), id)).collect())
+    }
 }
 
 unsafe fn eligible(h: HWND) -> bool {

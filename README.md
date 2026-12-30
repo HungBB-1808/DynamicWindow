@@ -68,7 +68,7 @@ Bật sẵn, thay cho taskbar của Windows. Trong cài đặt có thể chọn 
 - Nút chuông mở **bảng thông báo** riêng: các thông báo đang có, bấm để mở, xoá từng cái hoặc xoá hết, kèm lịch tháng. Chấm đỏ là có thông báo chưa xem.
 - Chiếu hình, chụp hình và Cài đặt vẫn mở phần có sẵn của Windows.
 - Bấm chuột phải vào chỗ trống: tạm hiện taskbar Windows.
-- **Cửa sổ chảy ra từ biểu tượng** khi mở ứng dụng và chảy ngược về đó khi thu nhỏ, uốn thành phễu như trên macOS. Bấm giữa chừng thì nó quay ngược lại từ chỗ đang đứng. Tắt được trong cài đặt. Hiệu ứng dùng vài hàm của Windows không có trong tài liệu; bản Windows nào không có thì trở về hiệu ứng mặc định. Cửa sổ luôn nằm trên cùng thì hiện như thường.
+- **Cửa sổ chảy ra từ biểu tượng** khi mở ứng dụng và chảy ngược về đó khi thu nhỏ, uốn thành phễu như trên macOS. Bấm giữa chừng thì nó quay ngược lại từ chỗ đang đứng. Alt+Tab chỉ là chuyển cửa sổ nên hiện ngay, không hiệu ứng. Tắt được trong cài đặt. Hiệu ứng dùng vài hàm của Windows không có trong tài liệu; bản Windows nào không có thì trở về hiệu ứng mặc định. Cửa sổ luôn nằm trên cùng thì hiện như thường.
 
 Taskbar được trả lại khi thoát hoặc tắt thanh. Một tiến trình canh gác nhỏ trả lại taskbar nếu chương trình bị tắt ngang.
 

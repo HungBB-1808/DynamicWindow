@@ -5,6 +5,7 @@
 //! nào cần nền mới thì việc chụp dừng hẳn, ảnh cũ vẫn dùng được.
 use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
+use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
 use std::time::{Duration, Instant};
 use windows::core::{Interface, Result};
 use windows::Win32::Foundation::{E_FAIL, RECT};
@@ -44,10 +45,44 @@ impl Drop for Capture {
     }
 }
 
+struct Held(IDXGIOutputDuplication);
+// Các đối tượng này của Windows dùng được từ mọi luồng.
+unsafe impl Send for Held {}
+
+/// Trả khung hình về cho Windows. Lệnh đó đứng chờ tới lúc màn hình rảnh, có khi vài chục mili giây lúc máy
+/// bận, nên để một luồng khác chờ thay: mọi chuyển động của đảo và của thanh đều nằm trên luồng chính.
+struct Giver { give: Sender<Held>, done: Receiver<bool>, busy: bool }
+
+impl Giver {
+    fn start() -> Self {
+        let ((give, held), (tell, done)) = (channel::<Held>(), channel());
+        let _ = std::thread::Builder::new().stack_size(64 << 10).spawn(move || for h in held {
+            let ok = unsafe { h.0.ReleaseFrame().is_ok() };
+            // Bỏ phần của luồng này trước khi báo xong, để bên kia mở được lượt chụp mới.
+            drop(h);
+            if tell.send(ok).is_err() { return; }
+        });
+        Self { give, done, busy: false }
+    }
+
+    fn give(&mut self, d: IDXGIOutputDuplication) -> bool { self.busy = self.give.send(Held(d)).is_ok(); self.busy }
+
+    /// Khung trước trả xong chưa; `None` là còn đang trả.
+    fn free(&mut self) -> Option<bool> {
+        if !self.busy { return Some(true); }
+        let r = match self.done.try_recv() { Ok(ok) => Some(ok), Err(TryRecvError::Empty) => None, Err(TryRecvError::Disconnected) => Some(false) };
+        self.busy = r.is_none();
+        r
+    }
+
+    fn settle(&mut self) { if std::mem::take(&mut self.busy) { let _ = self.done.recv_timeout(RETRY); } }
+}
+
 /// Lượt chụp dùng chung của một màn hình.
 #[derive(Default)]
 pub struct Feed {
     dupl: Option<IDXGIOutputDuplication>,
+    giver: Option<Giver>,
     regions: Vec<Weak<Region>>,
     /// Khung kế tiếp là khung đầu của lượt chụp: luôn đủ cả màn hình.
     whole: bool,
@@ -90,6 +125,7 @@ impl Feed {
     fn begin(&mut self, dev: &ID3D11Device, output: &IDXGIOutput) -> Result<()> {
         self.dupl = None;
         self.retry = Some(Instant::now() + RETRY);
+        self.giver.get_or_insert_with(Giver::start).settle();
         unsafe {
             let dupl = output.cast::<IDXGIOutput1>()?.DuplicateOutput(dev)?;
             // Màn hình xoay cần xoay lại ảnh chụp; hiện chưa hỗ trợ nên dùng kính mờ.
@@ -114,6 +150,8 @@ impl Feed {
 
     /// Lấy khung mới nếu có, không chờ. Trả về true nếu nền của `c` vừa đổi.
     pub fn poll(&mut self, dev: &ID3D11Device, output: &IDXGIOutput, ctx: &ID3D11DeviceContext, c: &Capture) -> bool {
+        // Có cửa sổ đang bay thì cả hệ thống dồn sức cho nó: giữ nền cũ thêm nửa giây, còn hơn để thanh khựng.
+        if c.ready() && crate::bloom::busy() { return c.0.news.replace(false); }
         if self.retry.is_some_and(|t| Instant::now() >= t) { let _ = self.begin(dev, output); }
         if self.dupl.is_some() && !self.next(ctx) { (self.dupl, self.retry) = (None, Some(Instant::now() + RETRY)); }
         c.0.news.replace(false)
@@ -122,6 +160,7 @@ impl Feed {
     /// Trả về false khi mất quyền chụp.
     fn next(&mut self, ctx: &ID3D11DeviceContext) -> bool {
         let Some(dupl) = self.dupl.clone() else { return false };
+        match self.giver.get_or_insert_with(Giver::start).free() { Some(true) => {} Some(false) => return false, None => return true }
         unsafe {
             let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
             let mut res = None;
@@ -148,7 +187,8 @@ impl Feed {
                     if change == Change::Real { r.news.set(true); }
                 }
             }
-            dupl.ReleaseFrame().is_ok()
+            drop(res);
+            self.giver.as_mut().is_some_and(|g| g.give(dupl))
         }
     }
 

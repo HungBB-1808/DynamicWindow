@@ -81,7 +81,7 @@ use windows::Win32::System::Power::*;
 use windows::Win32::System::Registry::*;
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::System::SystemServices::GUID_VIDEO_CURRENT_MONITOR_BRIGHTNESS;
-use windows::Win32::System::Threading::{CreateMutexW, WaitForSingleObject, INFINITE};
+use windows::Win32::System::Threading::{CreateMutexW, GetCurrentThread, SetThreadPriority, WaitForSingleObject, INFINITE, THREAD_PRIORITY_ABOVE_NORMAL};
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::HiDpi::*;
@@ -227,8 +227,8 @@ unsafe extern "system" fn on_window_event(_: HWINEVENTHOOK, event: u32, hwnd: HW
     if event == EVENT_SYSTEM_FOREGROUND {
         bloom::seen(hwnd);
         push(Ev::Foreground);
-    } else if event == EVENT_SYSTEM_MINIMIZESTART || event == EVENT_SYSTEM_MINIMIZEEND {
-        dock::turning(hwnd, event == EVENT_SYSTEM_MINIMIZEEND);
+    } else if event == EVENT_SYSTEM_MINIMIZESTART {
+        dock::leaving(hwnd);
     } else if object == OBJID_WINDOW.0 && hwnd == GetForegroundWindow() {
         bloom::seen(hwnd);
         push(Ev::Resized);
@@ -1345,6 +1345,8 @@ fn run(debug: Option<PathBuf>, dir: PathBuf) -> Result<()> {
         }
         // Manifest đã khai báo; gọi lại chỉ để phòng khi thiếu manifest.
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        // Máy bận thì vẫn vẽ đều: mỗi khung chỉ tốn một chút, lúc nghỉ thì không tốn gì.
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
         // Kéo thả cần OLE, không chỉ COM.
         OleInitialize(None)?;
         let _queue = gpu::dispatcher_queue()?;
@@ -1381,7 +1383,7 @@ fn run(debug: Option<PathBuf>, dir: PathBuf) -> Result<()> {
         let _bright = RegisterPowerSettingNotification(HANDLE(touch.0), &GUID_VIDEO_CURRENT_MONITOR_BRIGHTNESS, DEVICE_NOTIFY_WINDOW_HANDLE);
         SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, None, Some(on_window_event), 0, 0,
             WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
-        SetWinEventHook(EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND, None, Some(on_window_event), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+        SetWinEventHook(EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZESTART, None, Some(on_window_event), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
         bloom::seen(GetForegroundWindow());
         let (transparency, motion) = preferences();
         let now = Instant::now();

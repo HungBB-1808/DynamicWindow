@@ -1,6 +1,6 @@
 //! Thanh ứng dụng thay cho taskbar. Cùng cách làm với đảo: một cửa sổ chỉ để hiển thị,
 //! một cửa sổ vô hình nhận chuột, và ngủ hẳn khi không có gì chuyển động.
-use crate::apps::{self, Ask, Got, Icon, Id, Pin, Shell};
+use crate::apps::{self, Ask, Got, Icon, Id, Lister, Pin, Shell};
 use crate::bloom::{self, Bloom, Way};
 use crate::glass::Glass;
 use crate::gpu::{Bitmap, Font, Gpu, Painter, Params, Surface};
@@ -84,10 +84,13 @@ fn push(e: Ev) {
 
 fn home_of(h: HWND) -> Option<RECT> { HOMES.with_borrow(|v| v.iter().find(|i| i.0 == h.0 as isize).map(|i| i.1)) }
 
-/// Cửa sổ sắp mở lại: giấu nó ngay, rồi cho nó chảy ra từ biểu tượng. Sắp thu nhỏ thì phủ hình lên trước.
-pub fn turning(h: HWND, back: bool) {
-    if let (Some(r), Some((b, under))) = (home_of(h), FLY.with_borrow(|f| f.clone())) { b.turn(h, r, under, if back { Way::Back } else { Way::Away }, back); }
+/// Cho cửa sổ chảy ra từ biểu tượng, hoặc chảy ngược vào đó. `ask`: nhờ bên kia ra lệnh cho cửa sổ luôn.
+fn fly(h: HWND, way: Way, ask: bool) -> bool {
+    match (home_of(h), FLY.with_borrow(|f| f.clone())) { (Some(r), Some((b, under))) => b.turn(h, r, under, way, ask), _ => false }
 }
+
+/// Cửa sổ đang thu nhỏ bằng nút của chính nó: phủ hình lên trước.
+pub fn leaving(h: HWND) { fly(h, Way::Away, false); }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     let (x, y) = (lp.0 as i16 as i32, (lp.0 >> 16) as i16 as i32);
@@ -113,7 +116,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             let h = HWND((*ask).0 as _);
             let Some(mut r) = home_of(h) else { return LRESULT(0) };
             // Trả lời một chỗ rỗng thì Windows bỏ luôn hiệu ứng của nó, chỉ còn hiệu ứng của mình.
-            if IsIconic(h).as_bool() && FLY.with_borrow(|f| f.clone()).is_some_and(|(b, under)| b.covers(h, r, under)) { r = RECT::default(); }
+            // Mở lại bằng Alt+Tab là chuyển cửa sổ chứ không phải mở ứng dụng, nên cũng không cần hiệu ứng nào.
+            if FLY.with_borrow(|f| f.clone()).is_some_and(|(b, under)| !IsIconic(h).as_bool() || b.covers(h, r, under)) { r = RECT::default(); }
             (*ask).1 = [r.left, r.top, r.right, r.bottom].map(|v| v as i16);
             return LRESULT(1);
         }
@@ -192,6 +196,7 @@ pub struct Dock {
     auto: bool,
     reserve: bool,
     shell: Shell,
+    lister: Lister,
     known: HashMap<isize, Id>,
     slots: Vec<Slot>,
     pics: HashMap<String, Pic>,
@@ -294,7 +299,7 @@ impl Dock {
             let at = ((m.left + m.right - size.0) / 2 - m.left, m.bottom - size.1 - m.top);
             let glass = Glass::new(view, RECT { left: at.0, top: at.1, right: at.0 + size.0, bottom: at.1 + size.1 });
             let mut d = Self {
-                view, touch, surface, spot, dir: dir.into(), auto, reserve: false, shell, known: HashMap::new(), slots, pics: HashMap::new(),
+                view, touch, surface, spot, dir: dir.into(), auto, reserve: false, shell, lister: Lister::start(touch, WM_WORKER), known: HashMap::new(), slots, pics: HashMap::new(),
                 active: GetForegroundWindow(), mouse: None, press: None, hide: Spring::at(1.0), width: Spring::at(200.0), label: Spring::at(0.0), named: 0,
                 full: false, away: false, hide_at: None, refresh_at: None, rest_at: None, placed: Cell::new((0, 0, 0, 0)), launcher: None, apps: Vec::new(), front: Vec::new(),
                 glass, until: Instant::now(), look_at: Some(Instant::now()), behind: Vec::new(), read_to: notes::now(), lit: false, asked: None,
@@ -470,6 +475,7 @@ impl Dock {
             Ev::Start => { if !self.full && !self.away { self.reveal(); self.search(false); } }
             Ev::Worker => {
                 let mut mine = false;
+                while let Some(w) = self.lister.next() { mine = true; self.arrange(w); }
                 while let Some(r) = self.radios.next() { mine = true; self.radio(r); }
                 // Mở ứng dụng từ một thông báo thì bảng cũng đóng lại.
                 if let Some(p) = self.panel.as_mut().and_then(|p| p.listen()) { self.panel = None; self.shell.ask(Ask::Open(p)); self.closed(); }
@@ -707,7 +713,8 @@ impl Dock {
 
     /// Cửa sổ mới của ứng dụng: cho nó lớn dần từ biểu tượng.
     fn grow(&mut self, h: HWND) {
-        if self.bloom.is_none() || self.full || self.away || !bloom::worthy(h) { return; }
+        // Đã có trên thanh thì chỉ là chuyển qua lại.
+        if self.bloom.is_none() || self.full || self.away || self.slots.iter().any(|s| s.wins.contains(&h)) || !bloom::worthy(h) { return; }
         let id = self.known.entry(h.0 as isize).or_insert_with(|| unsafe { apps::identify(h) }).clone();
         let i = self.slots.iter().position(|s| s.kind == Kind::App && s.id.same(&id));
         let mut from = self.home(i);
@@ -805,7 +812,12 @@ impl Dock {
     fn refresh(&mut self) {
         self.refresh_at = None;
         self.listen();
-        let wins = apps::windows(&mut self.known);
+        self.lister.ask();
+    }
+
+    /// Gom các cửa sổ vừa liệt kê theo ứng dụng.
+    fn arrange(&mut self, wins: Vec<(HWND, Id)>) {
+        self.known = wins.iter().map(|(h, id)| (h.0 as isize, id.clone())).collect();
         for s in &mut self.slots { s.wins.clear(); }
         for (h, id) in wins {
             if let Some(s) = self.slots.iter_mut().find(|s| s.kind == Kind::App && s.id.same(&id)) {
@@ -1260,15 +1272,15 @@ impl Drop for Dock {
 }
 
 fn minimize(h: HWND) {
-    match (home_of(h), FLY.with_borrow(|f| f.clone())) {
-        (Some(r), Some((b, under))) => b.minimize(h, r, under),
-        _ => unsafe { let _ = ShowWindowAsync(h, SW_MINIMIZE); },
-    }
+    if !fly(h, Way::Away, true) { unsafe { let _ = ShowWindowAsync(h, SW_MINIMIZE); } }
 }
 
 pub fn focus(h: HWND) {
     unsafe {
-        if IsIconic(h).as_bool() { turning(h, true); let _ = ShowWindowAsync(h, SW_RESTORE); }
+        if IsIconic(h).as_bool() {
+            if fly(h, Way::Back, true) { return; }
+            let _ = ShowWindowAsync(h, SW_RESTORE);
+        }
         let _ = SetForegroundWindow(h);
     }
 }
