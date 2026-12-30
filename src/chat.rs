@@ -50,8 +50,8 @@ impl Site {
 pub enum Got { Ready(bool),
     /// Người nhắn gần đây, và ảnh đại diện của từng người nếu thấy.
     People(Vec<Person>, Vec<Option<Icon>>),
-    /// Những dòng chưa đọc: người, chữ, ảnh, và có phải vừa tới trong vài phút không.
-    Unread(Vec<(String, String, Option<Icon>, bool)>),
+    /// Những dòng chưa đọc: người, chữ, ảnh, và đã tới bao nhiêu phút nếu trang có ghi.
+    Unread(Vec<(String, String, Option<Icon>, Option<u32>)>),
     Sent, Failed(String), Gone }
 
 pub struct Chat(Helper<Got>);
@@ -99,11 +99,11 @@ fn write(w: &mut impl Write, g: &Got) -> std::io::Result<()> {
         Got::Unread(v) => {
             w.write_all(b"U")?;
             w.write_all(&(v.len() as u32).to_le_bytes())?;
-            for (who, text, f, recent) in v {
+            for (who, text, f, age) in v {
                 put(w, who.as_bytes())?;
                 put(w, text.as_bytes())?;
                 put_icon(w, f)?;
-                w.write_all(&[*recent as u8])?;
+                w.write_all(&age.unwrap_or(u32::MAX).to_le_bytes())?;
             }
         }
         Got::People(v, f) => {
@@ -131,7 +131,7 @@ fn read_from(r: &mut impl std::io::Read) -> Option<Got> {
         b'E' => Got::Failed(get_text(r)?),
         b'U' => {
             let mut v = Vec::new();
-            for _ in 0..get_num(r)? { v.push((get_text(r)?, get_text(r)?, get_icon(r)?, { r.read_exact(&mut tag).ok()?; tag[0] != 0 })); }
+            for _ in 0..get_num(r)? { v.push((get_text(r)?, get_text(r)?, get_icon(r)?, Some(get_num(r)?).filter(|n| *n != u32::MAX))); }
             Got::Unread(v)
         }
         b'L' => {
@@ -203,13 +203,23 @@ fn preview(rest: &[&str]) -> String {
 /// Trạng thái Messenger ghi cạnh tin đang tải lên: "Đang gửi...".
 fn is_sending(s: &str) -> bool { ["sending", "đang gửi"].contains(&s.trim().trim_end_matches(['.', '…']).to_lowercase().as_str()) }
 
-/// Dòng này ghi giờ là vừa xong hoặc trong ba phút vừa qua.
-fn recent(rest: &[&str]) -> bool {
-    rest.iter().any(|s| {
+/// Tin cuối của dòng này tới từ bao nhiêu phút trước, làm tròn xuống như trang ghi. Giờ đứng sau chữ của
+/// tin, nên tìm từ cuối lên.
+fn age(rest: &[&str]) -> Option<u32> {
+    rest.iter().rev().find_map(|s| {
         let l = s.trim().to_lowercase();
-        if ["vừa xong", "bây giờ", "now", "just now"].contains(&l.as_str()) { return true; }
+        if ["vừa xong", "bây giờ", "now", "just now"].contains(&l.as_str()) { return Some(0); }
         let unit = l.trim_start_matches(|c: char| c.is_ascii_digit());
-        l[..l.len() - unit.len()].parse::<u32>().is_ok_and(|n| n <= 3) && ["m", "min", "mins", "minute", "minutes", "phút"].contains(&unit.trim())
+        let n = l[..l.len() - unit.len()].parse::<u32>().ok()?;
+        let each = match unit.trim() {
+            "m" | "min" | "mins" | "minute" | "minutes" | "phút" => 1,
+            "h" | "hr" | "hrs" | "hour" | "hours" | "giờ" => 60,
+            "d" | "day" | "days" | "ngày" => 1440,
+            "w" | "week" | "weeks" | "tuần" => 10_080,
+            "y" | "year" | "years" | "năm" => 525_600,
+            _ => return None,
+        };
+        n.checked_mul(each)
     })
 }
 
@@ -410,7 +420,7 @@ fn pick(mut all: Vec<Row>, name: &str) -> Res<Person> {
 }
 
 /// Một dòng trong danh sách trò chuyện của Messenger.
-struct Row { who: Person, unread: bool, recent: bool, text: String, pic: Option<RECT> }
+struct Row { who: Person, unread: bool, age: Option<u32>, text: String, pic: Option<RECT> }
 
 /// Cửa sổ chính của Zalo. Khi chạy thử thì là một trang giả trong trình duyệt.
 fn is_zalo(h: HWND, id: &apps::Id, test: bool) -> bool {
@@ -688,7 +698,7 @@ impl Web {
     }
 
     /// Các tin chưa đọc, đọc trong cửa sổ riêng: không đụng tới thẻ hay cửa sổ nào của người dùng.
-    fn peek(&self) -> Res<Vec<(String, String, Option<Icon>, bool)>> {
+    fn peek(&self) -> Res<Vec<(String, String, Option<Icon>, Option<u32>)>> {
         self.own.borrow_mut().take_if(|o| !o.alive());
         let own = self.own.borrow().as_ref().map(|o| o.0);
         let h = match own { Some(h) => h, None => self.browser().and_then(|b| self.private(&b)).ok_or_else(|| self.closed())?.hwnd };
@@ -759,7 +769,7 @@ impl Web {
             let all: Vec<&str> = words.iter().map(|w| w.0.as_str()).collect();
             // Ảnh nằm giữa mép trái của dòng và chữ đầu tiên, cách mỗi bên một khoảng nhỏ.
             let pic = unsafe { e.CurrentBoundingRectangle() }.ok().and_then(|r| beside(&r, words[n].1.left));
-            v.push(Row { who: Person { id, name: words[n].0.clone(), twin: false }, unread: all.iter().any(|s| is_unread(s)), recent: recent(&all[n + 1..]), text: preview(&all[n + 1..]), pic });
+            v.push(Row { who: Person { id, name: words[n].0.clone(), twin: false }, unread: all.iter().any(|s| is_unread(s)), age: age(&all[n + 1..]), text: preview(&all[n + 1..]), pic });
         }
         Ok(v)
     }
@@ -933,13 +943,13 @@ impl Web {
 
     /// Trang tin nhắn đang hiện trong cửa sổ này: những dòng chưa đọc, gồm người, chữ và chỗ có ảnh.
     /// None nếu cửa sổ đang hiện trang khác.
-    pub fn unread(&self, h: HWND) -> Option<Vec<(Person, String, Option<Icon>, bool)>> {
+    pub fn unread(&self, h: HWND) -> Option<Vec<(Person, String, Option<Icon>, Option<u32>)>> {
         let (doc, u) = self.doc(h)?;
         page(&u, self.test.as_deref())?;
         let t = Tab { hwnd: h, doc };
         let v: Vec<Row> = self.rows(&t).ok()?.into_iter().filter(|r| r.unread).take(5).collect();
         let faces = if v.is_empty() { Vec::new() } else { self.faces(h, &v.iter().map(|r| r.pic).collect::<Vec<_>>()) };
-        Some(v.into_iter().zip(faces).map(|(r, f)| (r.who, r.text, f, r.recent)).collect())
+        Some(v.into_iter().zip(faces).map(|(r, f)| (r.who, r.text, f, r.age)).collect())
     }
 
     /// Trang còn tin chưa gửi xong không.
@@ -1326,7 +1336,7 @@ mod tests {
 
     #[test]
     fn short_names_need_an_unread_line() {
-        let row = |id: &str, name: &str, unread| Row { who: Person { id: id.into(), name: name.into(), twin: false }, unread, recent: false, text: String::new(), pic: None };
+        let row = |id: &str, name: &str, unread| Row { who: Person { id: id.into(), name: name.into(), twin: false }, unread, age: None, text: String::new(), pic: None };
         let go = |v, n| pick(v, n).map(|p| p.id).ok();
         assert_eq!(go(vec![row("1", "Sơn Nguyễn", true), row("2", "Lê Sơn", false)], "Sơn").as_deref(), Some("1"));
         // Tin tới từ nhóm: dòng riêng của Sơn không có gì mới.
@@ -1363,7 +1373,9 @@ mod tests {
         assert_eq!(preview(&["5 phút", "12 con mèo", "3 giờ"]), "12 con mèo");
         assert_eq!(preview(&["2g", "👍"]), "2g");
         assert!(is_sending("Sending...") && is_sending("Đang gửi…") && !is_sending("Đang gửi hàng nhé") && !is_sending("Sent"));
-        assert!(recent(&["Alo", "·", "2 phút"]) && recent(&["Alo", "1m"]) && recent(&["now"]) && !recent(&["3 giờ"]) && !recent(&["Alo", "4 phút"]) && !recent(&["2 con mèo", "15m"]));
+        assert_eq!([age(&["Alo", "·", "2 phút"]), age(&["Alo", "1m"]), age(&["now"]), age(&["5m", "·", "3 giờ"]), age(&["2 con mèo", "15m"]), age(&["Alo", "1 ngày"]), age(&["3w"])],
+            [Some(2), Some(1), Some(0), Some(180), Some(15), Some(1440), Some(30_240)]);
+        assert_eq!((age(&["Alo"]), age(&["2 con mèo"]), age(&["99999999y"]), age(&[])), (None, None, None, None));
         assert!(blank("\u{FEFF}\n ") && !blank("chào"));
     }
 }

@@ -49,6 +49,14 @@ const PEEK_REST: Duration = Duration::from_secs(300);
 /// chờ lâu gấp đôi lần trước, và chỉ vài lần rồi thôi.
 const AGAIN: Duration = Duration::from_secs(20);
 const AGAIN_TIMES: u32 = 4;
+/// Trang ghi giờ tới từng phút, nên chỉ tin là vừa nhắn khi chưa quá chừng này phút.
+const JUST_NOW: u32 = 3;
+/// Không xem lại được trang thì trong khoảng này coi như vẫn là tin đã báo.
+const UNSURE: Duration = Duration::from_secs(600);
+/// Thông báo của Windows có thể tới sau khi đảo đã tự đọc được tin.
+const LATE: Duration = Duration::from_secs(300);
+/// Đang bận tay thì bao lâu thử xem lại một lần.
+const RETRY: Duration = Duration::from_secs(1);
 /// Số người trong danh sách, và số tin gần nhất giữ lại của mỗi người.
 pub const MAX: usize = 5;
 const KEPT: usize = 5;
@@ -61,6 +69,12 @@ impl From {
     fn site(self) -> Option<Site> { match self { Self::Zalo => Some(Site::Zalo), Self::Messenger => Some(Site::Messenger), Self::Other(_) => None } }
 }
 
+/// Nơi báo tin: cửa sổ tự vẽ của ứng dụng, thông báo của Windows, trang đang hiện, hoặc tiêu đề thẻ (kèm
+/// nội dung đọc trong cửa sổ riêng). Hai nơi đầu báo từng tin một. Hai nơi sau chỉ cho thấy tin cuối còn
+/// chưa đọc, nên cùng một tin sẽ thấy đi thấy lại.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Via { Popup, Toast, Page, Title }
+
 #[derive(Clone, PartialEq, Debug)]
 pub struct Mail { from: From,
     /// Mã ứng dụng đã gửi, hoặc địa chỉ của trang web.
@@ -71,7 +85,9 @@ pub struct Mail { from: From,
     /// Cách gọi lại ứng dụng qua chính thông báo, nếu có.
     way: Option<Way>,
     /// Các tin trước đó của cùng người, cũ nhất đứng đầu, và số tin chưa xem.
-    old: Vec<String>, new: usize }
+    old: Vec<String>, new: usize,
+    /// Biết tin này từ đâu, và trang ghi nó tới từ bao nhiêu phút trước.
+    via: Via, age: Option<u32> }
 
 /// Thêm một tin. Cùng một người thì gom vào chung một mục và đưa lên đầu.
 fn join(list: &mut Vec<Mail>, mut m: Mail) {
@@ -84,13 +100,14 @@ fn join(list: &mut Vec<Mail>, mut m: Mail) {
     });
     if let Some(o) = at.map(|i| list.remove(i)) {
         if m.text.is_empty() { m.who = o.who; }
+        // Biết tên trước rồi mới biết nội dung: vẫn là một tin.
+        m.new = if o.text.is_empty() && o.new > 0 && !m.text.is_empty() { m.new.max(o.new) } else { m.new + o.new };
         // Mục chỉ đếm số tin thì số mới thay số cũ.
         if m.who != m.from.name() {
             m.old = o.old;
             if !o.text.is_empty() { m.old.push(o.text); }
             m.old.drain(..(m.old.len() + 1).saturating_sub(KEPT));
         }
-        m.new += o.new;
         m.face = m.face.or(o.face);
         m.way = m.way.or(o.way);
     }
@@ -98,26 +115,85 @@ fn join(list: &mut Vec<Mail>, mut m: Mail) {
     list.truncate(MAX);
 }
 
-/// Thay những tin chỉ biết tên, hoặc chưa biết của ai, bằng nội dung đọc được. `list` là những tin đang có.
-fn reveal(mail: Vec<Mail>, rows: Vec<(String, String, Option<Icon>, bool)>, list: &[Mail]) -> Vec<Mail> {
+/// Những tin Messenger đã hiện, để không báo lại. Vẫn nhớ khi người dùng đã xem hay xoá khỏi danh sách.
+struct Past { start: Instant, all: Vec<Shown> }
+struct Shown { who: String, text: String, via: Via,
+    /// Lần cuối biết chắc đây là tin mới nhất của người đó.
+    at: Instant }
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Verdict { New,
+    /// Chưa hiện nhưng đã cũ: đưa vào danh sách mà không báo.
+    Quiet,
+    /// Đã hiện rồi.
+    Twice }
+
+fn same_person(a: &str, b: &str) -> bool { a == b || goes_by(a, b) || goes_by(b, a) }
+/// Nơi này có thể cắt ngắn tin mà nơi kia ghi đủ. Chữ quá ngắn thì phải giống hẳn.
+fn same_text(a: &str, b: &str) -> bool { a == b || a.chars().count().min(b.chars().count()) >= 12 && (a.contains(b) || b.contains(a)) }
+
+impl Past {
+    fn new(start: Instant) -> Self { Self { start, all: Vec::new() } }
+
+    /// Tin cuối đã biết của người này.
+    fn last(&self, who: &str) -> Option<&Shown> { self.all.iter().filter(|s| same_person(&s.who, who)).max_by_key(|s| s.at) }
+
+    fn judge(&self, m: &Mail, now: Instant) -> Verdict {
+        if m.from != From::Messenger { return Verdict::New; }
+        let (last, since) = (self.last(&m.who), |s: &Shown| now.saturating_duration_since(s.at));
+        // Chỉ biết tên, không xem được nội dung.
+        if m.text.is_empty() { return if last.is_some_and(|l| since(l) < UNSURE) { Verdict::Twice } else { Verdict::New }; }
+        let same = self.all.iter().filter(|s| same_person(&s.who, &m.who) && !s.text.is_empty() && same_text(&s.text, &m.text)).max_by_key(|s| s.at);
+        if matches!(m.via, Via::Popup | Via::Toast) {
+            return if same.is_some_and(|s| matches!(s.via, Via::Page | Via::Title) && since(s) < LATE) { Verdict::Twice } else { Verdict::New };
+        }
+        if let Some(s) = same {
+            // Cũng có khi người ta nhắn lại đúng chữ đó. Chỉ tin khi trang ghi là vừa mới tới, sau hẳn lần đã
+            // biết. Cửa sổ riêng nằm khuất nên giờ ghi trong đó có thể chậm.
+            let gap = if m.via == Via::Page { Duration::from_secs(m.age.unwrap_or(0) as u64 * 60 + 90) } else { UNSURE };
+            return if m.age.is_some_and(|a| a <= JUST_NOW) && since(s) > gap { Verdict::New } else { Verdict::Twice };
+        }
+        // Muộn nhất thì tin này đã tới lúc nào. Tin vừa tới cũng đã được ghi là một phút, nên bớt đi một.
+        let Some(sent) = m.age.filter(|a| *a > 1).and_then(|a| now.checked_sub(Duration::from_secs((a as u64 - 1) * 60))) else { return Verdict::New };
+        if sent < self.start { return Verdict::Quiet; }
+        match last {
+            // Dòng này là tin mới nhất, mà lại tới trước tin đã hiện: vẫn là tin đó, viết theo cách khác.
+            Some(l) if sent + Duration::from_secs(30) < l.at => if l.text.is_empty() { Verdict::Quiet } else { Verdict::Twice },
+            _ => Verdict::New,
+        }
+    }
+
+    /// Xét một tin rồi nhớ nó.
+    fn take(&mut self, m: &Mail, now: Instant) -> Verdict {
+        let v = self.judge(m, now);
+        if m.from != From::Messenger { return v; }
+        if v != Verdict::Twice {
+            self.all.push(Shown { who: m.who.clone(), text: m.text.clone(), via: m.via, at: now });
+            if self.all.len() > 120 { self.all.remove(0); }
+        } else if let Some(s) = self.all.iter_mut().filter(|s| !m.text.is_empty() && same_person(&s.who, &m.who) && same_text(&s.text, &m.text)).max_by_key(|s| s.at) { s.at = now; }
+        v
+    }
+}
+
+type Line = (String, String, Option<Icon>, Option<u32>);
+
+/// Thay những tin chỉ biết tên, hoặc chưa biết của ai, bằng nội dung đọc được.
+fn reveal(mail: Vec<Mail>, rows: Vec<Line>, past: &Past, now: Instant) -> Vec<Mail> {
     let mut out: Vec<Mail> = Vec::new();
-    let have = |who: &str, text: &str| list.iter().any(|o| o.from == From::Messenger && o.who == who && (o.text == text || o.old.iter().any(|t| t == text)));
-    for mut m in mail {
+    let all: Vec<Mail> = rows.into_iter().map(|(who, text, face, age)| Mail { via: Via::Title, age, ..told_by_page(who, text, face) }).collect();
+    let mut add = |m: &Mail| if !out.iter().any(|o| o.who == m.who && o.text == m.text) { out.push(m.clone()); };
+    for m in &mail {
         if m.who.is_empty() {
             // Danh sách để tin mới nhất ở trên cùng.
-            for (who, text, face, _) in rows.iter().rev().filter(|r| r.3 && !have(&r.0, &r.1)) {
-                if !out.iter().any(|o| o.who == *who && o.text == *text) { out.push(told_by_page(who.clone(), text.clone(), face.clone())); }
-            }
+            all.iter().rev().filter(|r| r.age.is_some_and(|a| a <= JUST_NOW) && past.judge(r, now) == Verdict::New).for_each(&mut add);
             continue;
         }
-        // Trùng tên ngắn thì không đoán là ai.
-        let mut hits = rows.iter().filter(|r| goes_by(&r.0, &m.who));
-        if let (Some(r), None) = (hits.next(), hits.next()) {
-            // Tin này đã hiện mà chưa ai xem.
-            if list.iter().any(|o| o.from == From::Messenger && o.new > 0 && o.who == r.0 && o.text == r.1) { continue; }
-            (m.who, m.text, m.face) = (r.0.clone(), r.1.clone(), r.2.clone());
-        }
-        out.push(m);
+        let hits: Vec<&Mail> = all.iter().filter(|r| goes_by(&r.who, &m.who)).collect();
+        // Người này không còn tin nào chưa đọc: tiêu đề nói về tin đã hiện.
+        if hits.is_empty() { if past.last(&m.who).is_none() { add(m); } continue; }
+        // Trùng tên ngắn thì không đoán là ai, trừ khi chỉ một người có tin chưa hiện.
+        let fresh: Vec<&Mail> = hits.into_iter().filter(|r| past.judge(r, now) != Verdict::Twice).collect();
+        match fresh[..] { [] => {} [r] => add(r), _ => add(m) }
     }
     out
 }
@@ -253,7 +329,7 @@ fn open(n: &UserNotification, test: bool) -> std::result::Result<Option<Mail>, S
         .and_then(|p| media::decode(&std::fs::read(p).ok()?, face::SIDE).ok()).map(|px| Icon { w: face::SIDE, h: face::SIDE, px });
     let at = clock(n.CreationTime().map_or(0, |t| t.UniversalTime as u64));
     let logo = badge(from, &app, host.is_some(), "");
-    Ok(Some(Mail { from, logo, app: host.map_or(app, |h| format!("https://{h}/")), who, text, at, face, way, old: Vec::new(), new: 0 }))
+    Ok(Some(Mail { from, logo, app: host.map_or(app, |h| format!("https://{h}/")), who, text, at, face, way, old: Vec::new(), new: 0, via: Via::Toast, age: None }))
 }
 
 /// Khi chạy thử thì gọi về kịch bản thử thay cho ứng dụng thật.
@@ -377,7 +453,7 @@ impl Pages {
     /// Tin đọc được từ trang, và tên những người chỉ biết qua tiêu đề.
     fn poll(&mut self, test: bool) -> (Vec<Mail>, Vec<Mail>) {
         let (mut out, mut names) = (Vec::new(), Vec::new());
-        let bare = |who: String| told_by_page(who, String::new(), None);
+        let bare = |who: String| Mail { via: Via::Title, ..told_by_page(who, String::new(), None) };
         let front = unsafe { GetForegroundWindow() };
         let mut alive = HashSet::new();
         for (h, title, small) in apps::titled(&mut self.exes, |exe| BROWSERS.iter().any(|b| exe.rsplit('\\').next() == Some(b))) {
@@ -401,7 +477,7 @@ impl Pages {
                     names.extend(s.tabs.feed(all, looking, test, Instant::now(), &|| web.inbox(h)).into_iter().map(bare));
                     let exe = self.exes.get(&id).map(|_| apps::exe(h)).unwrap_or_default();
                     names.extend(s.counts.feed(all, looking, Instant::now()).into_iter().map(|(name, url, n)| Mail { from: From::Other(name), app: url.into(), logo: exe.clone(),
-                        who: name.into(), text: if n == 1 { tr!("Có 1 tin chưa đọc", "1 unread message").into() } else { trf!("Có {n} tin chưa đọc", "{n} unread messages") }, at: clock(0), face: None, way: None, old: Vec::new(), new: 0 }));
+                        who: name.into(), text: if n == 1 { tr!("Có 1 tin chưa đọc", "1 unread message").into() } else { trf!("Có {n} tin chưa đọc", "{n} unread messages") }, at: clock(0), face: None, way: None, old: Vec::new(), new: 0, via: Via::Title, age: None }));
                 }
                 s.due = Some(Instant::now() + Duration::from_millis(match all { None => 10_000, Some(_) if s.tabs.ours.is_empty() => 3000, _ => 900 }));
             }
@@ -425,9 +501,11 @@ impl Pages {
                     let known = p.known.get_or_insert_default();
                     let now: HashSet<_> = rows.iter().map(|r| (r.0.id.clone(), r.1.clone())).collect();
                     // Danh sách để tin mới nhất ở trên cùng.
-                    for (who, text, face, _) in rows.into_iter().rev() {
+                    for (who, text, face, age) in rows.into_iter().rev() {
                         let called = name.as_ref().is_some_and(|n| goes_by(&who.name, n));
-                        if (!first || called) && !known.contains(&(who.id, text.clone())) { out.push(told_by_page(who.name, text, face)); }
+                        // Tiêu đề báo cho một người, còn trong danh sách có thể có những dòng để đó từ lâu.
+                        let due = called || !first && age.is_none_or(|a| a <= JUST_NOW);
+                        if due && !known.contains(&(who.id, text.clone())) { out.push(Mail { age, ..told_by_page(who.name, text, face) }); }
                     }
                     *known = now;
                 }
@@ -442,7 +520,7 @@ impl Pages {
 }
 
 fn told_by_page(who: String, text: String, face: Option<Icon>) -> Mail {
-    Mail { from: From::Messenger, app: "https://www.facebook.com/messages/".into(), logo: logo::MESSENGER.into(), who, text, at: clock(0), face, way: None, old: Vec::new(), new: 0 }
+    Mail { from: From::Messenger, app: "https://www.facebook.com/messages/".into(), logo: logo::MESSENGER.into(), who, text, at: clock(0), face, way: None, old: Vec::new(), new: 0, via: Via::Page, age: None }
 }
 
 /// Bao lâu rồi người dùng không gõ phím hay động chuột.
@@ -486,7 +564,7 @@ fn watch(hwnd: isize, test: bool, tell: Sender<Option<Batch>>, quit: Receiver<()
             let from = sort(from, &n.words.who);
             note(format!("Nhận tin từ {} qua cửa sổ thông báo riêng", from.name()));
             let app = n.site.map_or("com.vng.zalo".to_string(), |s| format!("https://{s}/"));
-            fresh.push((0, Mail { from, logo: badge(from, &app, true, &n.exe), app, who: n.words.who, text: n.words.text, at: clock(0), face: n.face, way: None, old: Vec::new(), new: 0 }));
+            fresh.push((0, Mail { from, logo: badge(from, &app, true, &n.exe), app, who: n.words.who, text: n.words.text, at: clock(0), face: n.face, way: None, old: Vec::new(), new: 0, via: Via::Popup, age: None }));
         }
         let mut first = false;
         if Instant::now() >= due {
@@ -555,6 +633,10 @@ pub struct Inbox {
     got: Receiver<Option<Batch>>,
     _quit: Sender<()>,
     list: Vec<Mail>,
+    past: Past,
+    /// Tin chỉ biết tên của người đã báo, đợi rảnh tay để xem có đúng là tin mới không: từ lúc nào, và lúc
+    /// thử lại.
+    later: Option<(Instant, Instant, Vec<Mail>)>,
     /// Có tin chưa được hiện ra, và còn đáng hiện tới lúc nào.
     until: Option<Instant>,
     /// Lần đọc tin gần nhất trong cửa sổ riêng, và số lần hỏng liên tiếp.
@@ -574,7 +656,7 @@ impl Inbox {
         let ((tell, got), (stop, quit)) = (channel(), channel());
         let h = hwnd.0 as isize;
         std::thread::spawn(move || watch(h, debug, tell, quit));
-        Self { got, _quit: stop, list: Vec::new(), until: None, peeked: None, failed: 0, acted: channel(), reply: None, drafts: HashMap::new(), faces: HashMap::new() }
+        Self { got, _quit: stop, list: Vec::new(), past: Past::new(Instant::now()), later: None, until: None, peeked: None, failed: 0, acted: channel(), reply: None, drafts: HashMap::new(), faces: HashMap::new() }
     }
 }
 
@@ -597,14 +679,24 @@ impl App {
                 Act::Opened(app) => if let Some(app) = app { self.open_app(&app); },
             }
         }
+        let mut late = None;
+        if let Some(l) = self.inbox.as_mut().and_then(|i| i.later.as_mut()).filter(|l| Instant::now() >= l.1) { l.1 = Instant::now() + RETRY; late = Some(()); }
         // Đang gõ hoặc sắp bấm thì để yên, để không trả lời nhầm tin của người khác.
         if self.replying() || (self.opened && self.ui.banner && self.inside) { return; }
+        if let Some((since, _, mail)) = late.and_then(|_| self.inbox.as_mut()?.later.take()) {
+            let mail = if since.elapsed() < UNSURE { self.peek(mail) } else { mail };
+            if let Some(l) = self.inbox.as_mut().and_then(|i| i.later.as_mut()) { l.0 = since; }
+            self.receive(mail, true);
+        }
         while let Some(b) = self.inbox.as_ref().and_then(|i| i.got.try_recv().ok()) {
             let Some(b) = b else { log::line("Windows không cho đọc thông báo nên không hiện được tin nhắn đến"); continue };
             let mail = if b.first { b.mail } else { self.peek(b.mail) };
             self.receive(mail, !b.first);
         }
     }
+
+    /// Lúc cần thử xem lại những tin còn đợi.
+    pub fn mail_due(&self) -> Option<Instant> { self.inbox.as_ref().and_then(|i| i.later.as_ref()).map(|l| l.1) }
 
     /// Tin chỉ biết tên người gửi thì đi đọc nội dung trước. Trả về những tin hiện được ngay.
     fn peek(&mut self, mail: Vec<Mail>) -> Vec<Mail> {
@@ -613,16 +705,25 @@ impl App {
         let (bare, mut rest): (Vec<Mail>, Vec<Mail>) = mail.into_iter().partition(|m| may && m.from == From::Messenger && m.text.is_empty());
         if !bare.is_empty() {
             i.peeked = Some(Instant::now());
-            self.ask_chat(Asked::Peek(bare), |c| c.peek());
         }
         rest.retain(|m| !m.who.is_empty());
+        // Người này đã báo rồi mà lúc này chưa xem lại được: đợi, thay vì báo bừa lần nữa.
+        if self.cfg.peek && i.failed < PEEK_TRIES {
+            let (wait, now): (Vec<Mail>, Vec<Mail>) = rest.into_iter().partition(|m| m.from == From::Messenger && m.text.is_empty() && i.past.last(&m.who).is_some());
+            rest = now;
+            for m in wait {
+                let l = i.later.get_or_insert_with(|| (Instant::now(), Instant::now() + RETRY, Vec::new()));
+                if !l.2.iter().any(|o| o.who == m.who) { l.2.push(m); }
+            }
+        }
+        if !bare.is_empty() { self.ask_chat(Asked::Peek(bare), |c| c.peek()); }
         rest
     }
 
-    pub fn peeked(&mut self, mail: Vec<Mail>, got: std::result::Result<Vec<(String, String, Option<Icon>, bool)>, String>) {
+    pub fn peeked(&mut self, mail: Vec<Mail>, got: std::result::Result<Vec<Line>, String>) {
         let Some(i) = &mut self.inbox else { return };
         let mail = match got {
-            Ok(rows) => { i.failed = 0; reveal(mail, rows, &i.list) }
+            Ok(rows) => { i.failed = 0; reveal(mail, rows, &i.past, Instant::now()) }
             Err(why) => {
                 i.failed += 1;
                 log::line(&format!("Chưa đọc được nội dung tin Messenger: {why}"));
@@ -634,19 +735,22 @@ impl App {
 
     fn receive(&mut self, mail: Vec<Mail>, new: bool) {
         let Some(i) = &mut self.inbox else { return };
+        let now = Instant::now();
+        let mail: Vec<(Mail, bool)> = mail.into_iter().filter_map(|m| match i.past.take(&m, now) { Verdict::Twice if new => None, v => Some((m, v == Verdict::New)) }).collect();
         if mail.is_empty() { return; }
         let seen = !new || (self.opened && self.ui.mail_open);
+        let loud = !seen && mail.iter().any(|m| m.1);
         // Danh sách đổi thứ tự thì người đang xổ ra vẫn phải là người đó.
         let spread = self.ui.spread.filter(|_| !self.ui.banner).and_then(|n| i.list.get(n)).map(|m| (m.from, m.who.clone()));
-        for mut m in mail {
+        for (mut m, fresh) in mail {
             if let Some(f) = m.face.as_ref().and_then(|f| self.gpu.bitmap(f.w, f.h, &f.px)) { i.faces.insert(m.who.clone(), f); }
-            m.new = !seen as usize;
+            m.new = (!seen && fresh) as usize;
             join(&mut i.list, m);
         }
         i.faces.retain(|k, _| i.list.iter().any(|m| m.who == *k));
         self.ui.spread = spread.and_then(|s| i.list.iter().position(|m| m.from == s.0 && m.who == s.1));
         self.mail_changed();
-        if seen { return; }
+        if !loud { return; }
         self.fresh_mail();
         self.banner();
     }
@@ -894,15 +998,61 @@ mod tests {
 
     #[test]
     fn unread_lines_fill_in_what_titles_leave_out() {
-        let (m, r) = (|w: &str, t: &str| told_by_page(w.into(), t.into(), None), |w: &str, t: &str, new| (w.to_string(), t.to_string(), None, new));
-        let go = |mail: Vec<Mail>, rows, list: &[Mail]| reveal(mail, rows, list).into_iter().map(|m| format!("{}:{}", m.who, m.text)).collect::<Vec<_>>();
-        assert_eq!(go(vec![m("Sơn", "")], vec![r("Nguyễn Sơn", "Alo", false)], &[]), ["Nguyễn Sơn:Alo"]);
+        let (m, r) = (|w: &str, t: &str| told_by_page(w.into(), t.into(), None), |w: &str, t: &str, age| (w.to_string(), t.to_string(), None, Some(age)));
+        let t0 = Instant::now();
+        let go = |mail: Vec<Mail>, rows, had: &[Mail]| {
+            let mut p = Past::new(t0);
+            for m in had { p.take(m, t0); }
+            reveal(mail, rows, &p, t0 + Duration::from_secs(400)).into_iter().map(|m| format!("{}:{}", m.who, m.text)).collect::<Vec<_>>()
+        };
+        assert_eq!(go(vec![m("Sơn", "")], vec![r("Nguyễn Sơn", "Alo", 5)], &[]), ["Nguyễn Sơn:Alo"]);
         // Chưa biết của ai: chỉ lấy tin vừa tới và chưa có trên đảo.
-        let rows = vec![r("Mẹ", "Về chưa", true), r("Nguyễn Sơn", "Alo", true), r("Lớp", "Tin cũ", false)];
+        let rows = vec![r("Mẹ", "Về chưa", 0), r("Nguyễn Sơn", "Alo", 1), r("Lớp", "Tin cũ", 120)];
         assert_eq!(go(vec![m("", "")], rows.clone(), &[m("Nguyễn Sơn", "Alo")]), ["Mẹ:Về chưa"]);
         assert_eq!(go(vec![m("", ""), m("", "")], rows, &[]), ["Nguyễn Sơn:Alo", "Mẹ:Về chưa"]);
         assert!(go(vec![m("", "")], vec![], &[]).is_empty());
-        assert!(go(vec![m("Sơn", "")], vec![r("Nguyễn Sơn", "Alo", true)], &[Mail { new: 1, ..m("Nguyễn Sơn", "Alo") }]).is_empty());
+        // Tiêu đề nhắc lại tin đã hiện, hoặc tin đã đọc ở nơi khác.
+        assert!(go(vec![m("Sơn", "")], vec![r("Nguyễn Sơn", "Alo", 6)], &[m("Nguyễn Sơn", "Alo")]).is_empty());
+        assert!(go(vec![m("Sơn", "")], vec![r("Mẹ", "Về chưa", 0)], &[m("Nguyễn Sơn", "Alo")]).is_empty());
+        assert_eq!(go(vec![m("Sơn", "")], vec![], &[]), ["Sơn:"]);
+        // Hai người cùng tên gọi: chỉ một người có tin chưa hiện thì biết là ai.
+        let two = vec![r("Trần Sơn", "Mai nhé", 0), r("Nguyễn Sơn", "Alo", 6)];
+        assert_eq!(go(vec![m("Sơn", "")], two.clone(), &[m("Nguyễn Sơn", "Alo")]), ["Trần Sơn:Mai nhé"]);
+        assert_eq!(go(vec![m("Sơn", "")], two, &[]), ["Sơn:"]);
+    }
+
+    #[test]
+    fn a_message_is_told_once() {
+        use Verdict::*;
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let m = |via, who: &str, text: &str, age| Mail { via, age, ..told_by_page(who.into(), text.into(), None) };
+        let mut p = Past::new(t0);
+        assert_eq!(p.take(&m(Via::Title, "Nguyễn Sơn", "Tối nay đi ăn không", Some(0)), at(600)), New);
+        // Trang nhắc lại, dù bao lâu sau; thông báo của Windows tới trễ; chỉ còn tên.
+        for (s, age) in [(640, 0), (800, 3), (1500, 15), (9000, 120)] { assert_eq!(p.take(&m(Via::Title, "Nguyễn Sơn", "Tối nay đi ăn không", Some(age)), at(s)), Twice, "{s}"); }
+        assert_eq!(p.take(&m(Via::Page, "Nguyễn Sơn", "Tối nay đi ăn không", None), at(9100)), Twice);
+        assert_eq!(p.take(&m(Via::Toast, "Nguyễn Sơn", "Tối nay đi ăn không", None), at(9200)), Twice);
+        assert_eq!((p.take(&m(Via::Title, "Sơn", "", None), at(9300)), p.take(&m(Via::Title, "Mẹ", "", None), at(9300))), (Twice, New));
+        // Tin khác, người khác.
+        assert_eq!(p.take(&m(Via::Title, "Nguyễn Sơn", "Ok", Some(0)), at(9400)), New);
+        assert_eq!(p.take(&m(Via::Title, "Trần Sơn", "Ok", Some(0)), at(9400)), New);
+        // Nhắn lại đúng chữ đó, lâu sau.
+        assert_eq!(p.take(&m(Via::Title, "Nguyễn Sơn", "Ok", Some(0)), at(9500)), Twice);
+        assert_eq!(p.take(&m(Via::Title, "Nguyễn Sơn", "Ok", Some(1)), at(10_400)), New);
+        assert_eq!(p.take(&m(Via::Page, "Nguyễn Sơn", "Ok", Some(0)), at(10_500)), New);
+        // Windows báo hai lần là hai tin.
+        assert_eq!((p.take(&m(Via::Toast, "Mẹ", "Alo", None), at(10_600)), p.take(&m(Via::Toast, "Mẹ", "Alo", None), at(10_605))), (New, New));
+        // Cùng tin đó mà trang viết khác đi: giờ ghi cũ hơn lúc đã hiện.
+        assert_eq!(p.take(&m(Via::Title, "Mẹ", "Mẹ đã gửi một ảnh", Some(10)), at(11_100)), Twice);
+        assert_eq!(p.take(&m(Via::Title, "Mẹ", "Ăn cơm", Some(2)), at(11_100)), New);
+        // Có từ trước khi mở đảo: vào danh sách mà không báo.
+        let mut p = Past::new(t0);
+        assert_eq!(p.take(&m(Via::Title, "Bích", "Alo", Some(1)), at(5)), New, "đảo vừa mở, tin vừa tới");
+        assert_eq!((p.take(&m(Via::Title, "Lan", "Hôm qua", Some(1440)), at(60)), p.take(&m(Via::Title, "Lan", "Hôm qua", Some(1440)), at(90))), (Quiet, Twice));
+        // Chỉ biết tên trước, một lúc sau mới đọc được chữ.
+        assert_eq!((p.take(&m(Via::Title, "Hà", "", None), at(300)), p.take(&m(Via::Title, "Trần Hà", "Xong chưa", Some(5)), at(420))), (New, Quiet));
+        assert_eq!(p.take(&Mail { from: From::Zalo, ..m(Via::Toast, "Hà", "Alo", None) }, at(500)), New);
     }
 
     #[test]

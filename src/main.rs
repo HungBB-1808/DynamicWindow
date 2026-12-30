@@ -1119,7 +1119,7 @@ impl App {
         if self.cap.is_some() && self.opened || self.menu.is_some() { ms = 16; }
         if let Some(p) = self.dock.as_ref().and_then(|d| d.pace()) { ms = ms.min(p); }
         let end = match self.ui.timer { Timer::Running { end, .. } => Some(end), _ => None };
-        for t in [self.close_at, self.release_at, self.hud.map(|h| h.1), self.time_up, self.tick, self.resume_until, self.peek_until, self.dock.as_ref().and_then(|d| d.deadline()), self.bright_late.map(|b| b.1), end].into_iter().flatten() {
+        for t in [self.close_at, self.release_at, self.hud.map(|h| h.1), self.time_up, self.tick, self.resume_until, self.peek_until, self.dock.as_ref().and_then(|d| d.deadline()), self.bright_late.map(|b| b.1), end, self.mail_due()].into_iter().flatten() {
             ms = ms.min(t.saturating_duration_since(Instant::now()).as_millis() as u32 + 1);
         }
         ms
