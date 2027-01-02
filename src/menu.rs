@@ -14,12 +14,27 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 const EDGE: f32 = 32.0;
 const PAD: f32 = 7.0;
-const ROW: f32 = 34.0;
+const ROW: f32 = 32.0;
+/// Tên của một nhóm.
+const NAME: f32 = 25.0;
 const LINE: f32 = 9.0;
+/// Chỗ cho ký hiệu đứng trước tên.
+const GLYPH: f32 = 28.0;
 const WHITE: [f32; 3] = [1.0; 3];
 
-/// Một mục; mã 0 là vạch ngăn.
+/// Một mục; mã 0 là vạch ngăn. Chữ đầu nằm trong vùng dành riêng thì là ký hiệu đứng trước tên.
 pub type Item = (usize, String);
+/// Mã của tên nhóm: chỉ để đọc, không bấm được.
+pub const HEAD: usize = usize::MAX;
+
+fn live(i: &Item) -> bool { i.0 != 0 && i.0 != HEAD }
+
+fn split(s: &str) -> (Option<&str>, &str) {
+    match s.chars().next() { Some(c) if ('\u{E000}'..='\u{F8FF}').contains(&c) => { let (a, b) = s.split_at(c.len_utf8()); (Some(a), b) } _ => (None, s) }
+}
+
+/// Chiều cao của menu có các mục này.
+pub fn height(items: &[Item]) -> f32 { rows(items, 0.0).last().map_or(0.0, |r| r.y + r.h) + PAD }
 
 #[derive(PartialEq)]
 pub enum Ev { Move(i32, i32), Up(i32, i32), Key(u16), Close }
@@ -46,7 +61,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 
 fn rows(items: &[Item], w: f32) -> Vec<R> {
     let mut y = PAD;
-    items.iter().map(|i| { let h = if i.0 == 0 { LINE } else { ROW }; let r = R { x: PAD, y, w: w - 2.0 * PAD, h }; y += h; r }).collect()
+    items.iter().map(|i| { let h = match i.0 { 0 => LINE, HEAD => NAME, _ => ROW }; let r = R { x: PAD, y, w: w - 2.0 * PAD, h }; y += h; r }).collect()
 }
 
 pub struct Menu {
@@ -59,6 +74,7 @@ pub struct Menu {
     size: (u32, u32),
     items: Vec<Item>,
     wide: f32,
+    inset: f32,
     tall: f32,
     /// Mọc lên trên con trỏ, hay xuống dưới.
     up: bool,
@@ -72,8 +88,9 @@ pub struct Menu {
 
 impl Menu {
     pub fn open(gpu: &Gpu, at: POINT, mon: RECT, scale: f32, items: Vec<Item>, clear: bool) -> Result<Self> {
-        let wide = items.iter().map(|i| gpu.measure(&i.1, Font::Body)).fold(130.0, f32::max).min(340.0) + 40.0;
-        let tall = rows(&items, wide).last().map_or(0.0, |r| r.y + r.h) + PAD;
+        let inset = if items.iter().any(|i| split(&i.1).0.is_some()) { GLYPH } else { 0.0 };
+        let wide = items.iter().map(|i| gpu.measure(split(&i.1).1, if i.0 == HEAD { Font::Tag } else { Font::Body })).fold(130.0, f32::max).min(340.0) + 40.0 + inset;
+        let tall = height(&items);
         let edge = (EDGE * scale) as i32;
         let (cw, ch) = (((wide + 2.0 * EDGE) * scale) as i32, ((tall + 2.0 * EDGE) * scale) as i32);
         let up = at.y + ch - 2 * edge > mon.bottom - edge / 2;
@@ -90,13 +107,13 @@ impl Menu {
             let area = RECT { left: left - mon.left, top: top - mon.top, right: left - mon.left + cw, bottom: top - mon.top + ch };
             let mut open = Spring::at(0.0);
             open.to(1.0, 0.24, 0.86);
-            Ok(Self { hwnd, surface: None, glass: Glass::new(hwnd, area), clear, scale, size: (cw as u32, ch as u32), items, wide, tall, up, pick: None, open, snap: None, dirty: true, animating: true, last: Instant::now() })
+            Ok(Self { hwnd, surface: None, glass: Glass::new(hwnd, area), clear, scale, size: (cw as u32, ch as u32), items, wide, inset, tall, up, pick: None, open, snap: None, dirty: true, animating: true, last: Instant::now() })
         }
     }
 
     fn at(&self, x: i32, y: i32) -> Option<usize> {
         let (x, y) = (x as f32 / self.scale - EDGE, y as f32 / self.scale - EDGE);
-        rows(&self.items, self.wide).iter().zip(&self.items).position(|(r, i)| i.0 != 0 && r.has(x, y))
+        rows(&self.items, self.wide).iter().zip(&self.items).position(|(r, i)| live(i) && r.has(x, y))
     }
 
     pub fn handle(&mut self, e: Ev) -> Option<Act> {
@@ -115,7 +132,7 @@ impl Menu {
                     let n = self.items.len();
                     let step = if k == VK_DOWN { 1 } else { n - 1 };
                     let mut i = self.pick.unwrap_or(if k == VK_DOWN { n - 1 } else { 0 });
-                    for _ in 0..n { i = (i + step) % n; if self.items[i].0 != 0 { break; } }
+                    for _ in 0..n { i = (i + step) % n; if live(&self.items[i]) { break; } }
                     (self.pick, self.dirty) = (Some(i), true);
                 }
                 _ => {}
@@ -160,7 +177,11 @@ impl Menu {
             for (n, (r, i)) in rows(&self.items, self.wide).into_iter().zip(&self.items).enumerate() {
                 if i.0 == 0 { g.rrect(R { x: r.x + 10.0, y: r.y + LINE / 2.0 - 0.5, w: r.w - 20.0, h: 1.0 }, 0.5, WHITE, 0.16 * a); continue; }
                 if self.pick == Some(n) { g.rrect(r, 11.0, WHITE, 0.18 * a); }
-                g.text(&i.1, Font::Body, R { x: r.x + 12.0, w: r.w - 20.0, ..r }, WHITE, a);
+                let (glyph, name) = split(&i.1);
+                let at = R { x: r.x + 12.0 + self.inset, w: r.w - 20.0 - self.inset, ..r };
+                if i.0 == HEAD { g.text(name, Font::Tag, R { x: r.x + 12.0, w: r.w - 20.0, y: r.y + 3.0, h: r.h - 3.0 }, WHITE, 0.6 * a); continue; }
+                if let Some(s) = glyph { g.text(s, Font::IconSmall, R { x: r.x + 6.0, w: GLYPH, ..r }, WHITE, 0.85 * a); }
+                g.text(name, Font::Body, at, WHITE, a);
             }
         })
     }
@@ -182,5 +203,12 @@ mod tests {
     fn separators_are_thin_and_rows_do_not_overlap() {
         let r = rows(&[(1, "A".into()), (0, String::new()), (2, "B".into())], 200.0);
         assert_eq!((r[0].y, r[1].y, r[2].y, r[1].h), (PAD, PAD + ROW, PAD + ROW + LINE, LINE));
+    }
+
+    #[test]
+    fn a_leading_symbol_is_not_part_of_the_name() {
+        assert_eq!(split("\u{E7EF}Chạy"), (Some("\u{E7EF}"), "Chạy"));
+        assert_eq!(split("Ảnh"), (None, "Ảnh"));
+        assert!(!live(&(HEAD, "Gần đây".into())) && !live(&(0, String::new())) && live(&(1, "Mở".into())));
     }
 }

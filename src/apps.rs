@@ -2,6 +2,7 @@
 //! Các việc phải hỏi Windows Shell chạy trong một tiến trình phụ, xem `Shell`.
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use crate::jump::{self, Deed};
 use crate::helper::{get, get_num, get_text, put, From, Helper};
 use std::io::{BufWriter, Read, Write};
 use std::sync::mpsc::{channel, Receiver, Sender};
@@ -45,11 +46,18 @@ pub enum Ask { Pins(PathBuf), Installed, Icon(String, i32),
     /// Hình xem trước của nội dung file, trả lời như Icon.
     Thumb(String, i32),
     Open(String),
+    /// Ứng dụng này làm được những gì, và làm một việc trong đó (kèm file chạy của nó).
+    Jump(String, Id),
+    Do(String, String, Deed),
+    /// Chạy bằng quyền quản trị, và mở bảng thuộc tính.
+    Admin(String),
+    About(String),
     /// Mở các file bằng ứng dụng có đường dẫn và file chạy này.
     With(String, String, Vec<PathBuf>),
     /// Cho người dùng chọn một thư mục, bắt đầu từ thư mục này.
     Folder(String) }
 pub enum Got {
+    Jump(String, Vec<Deed>),
     Folder(Option<String>),
     Pins(Vec<Pin>),
     Installed(Vec<Pin>),
@@ -76,6 +84,10 @@ impl Shell {
             Ask::Icon(p, px) => format!("I{px}\t{p}\n"),
             Ask::Thumb(p, px) => format!("T{px}\t{p}\n"),
             Ask::Open(p) => format!("O0\t{p}\n"),
+            Ask::Jump(p, id) => format!("J0\t{p}\t{}\t{}\n", id.aumid.unwrap_or_default(), id.exe),
+            Ask::Do(p, exe, d) => { let mut b = Vec::new(); let _ = jump::write(&mut b, &[d]); format!("D0\t{p}\t{exe}\t{}\n", b.iter().map(|b| format!("{b:02x}")).collect::<String>()) }
+            Ask::Admin(p) => format!("A0\t{p}\n"),
+            Ask::About(p) => format!("Q0\t{p}\n"),
             Ask::With(p, exe, v) => format!("W0\t{p}\t{exe}{}\n", v.iter().map(|f| format!("\t{}", f.display())).collect::<String>()),
             Ask::Folder(p) => format!("F0\t{p}\n"),
         });
@@ -84,6 +96,7 @@ impl Shell {
     pub fn next(&mut self) -> Option<Got> { self.0.next().map(|g| g.unwrap_or(Got::Gone)) }
     pub fn idle(&self) -> bool { self.0.idle() }
     pub fn rest(&mut self) { self.0.rest(); }
+    pub fn kill(&mut self) { self.0.kill(); }
 }
 
 fn put_pins(w: &mut impl Write, v: &[Pin]) -> std::io::Result<()> {
@@ -96,6 +109,7 @@ fn write_got(w: &mut impl Write, g: &Got) -> std::io::Result<()> {
     match g {
         Got::Pins(v) => { w.write_all(b"P")?; put_pins(w, v)?; }
         Got::Installed(v) => { w.write_all(b"L")?; put_pins(w, v)?; }
+        Got::Jump(p, v) => { w.write_all(b"J")?; put(w, p.as_bytes())?; jump::write(w, v)?; }
         Got::Opened(ok) => w.write_all(&[b'O', *ok as u8])?,
         Got::Folder(p) => { w.write_all(b"F")?; put(w, p.as_deref().unwrap_or("").as_bytes())?; }
         Got::Icon(p, n, i) => {
@@ -124,6 +138,7 @@ fn read_got(r: &mut impl Read) -> Option<Got> {
         b'P' => Got::Pins(get_pins(r)?),
         b'L' => Got::Installed(get_pins(r)?),
         b'O' => { r.read_exact(&mut tag).ok()?; Got::Opened(tag[0] != 0) }
+        b'J' => Got::Jump(get_text(r)?, jump::read(r)?),
         b'F' => Got::Folder(Some(get_text(r)?).filter(|p| !p.is_empty())),
         b'I' => {
             let (path, name, w, px) = (get_text(r)?, get_text(r)?, get_num(r)?, get(r)?);
@@ -138,6 +153,8 @@ fn read_got(r: &mut impl Read) -> Option<Got> {
 pub fn serve() {
     unsafe { let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE); }
     let mut out = BufWriter::new(std::io::stdout().lock());
+    // Hộp hỏi quyền và bảng thuộc tính đứng đợi người dùng, nên mỗi cái một luồng.
+    let mut waits = Vec::new();
     for l in std::io::stdin().lines().map_while(|l| l.ok()) {
         let Some((head, arg)) = l.split_once('\t') else { continue };
         let g = unsafe {
@@ -146,12 +163,36 @@ pub fn serve() {
                 b'L' => Got::Installed(installed().unwrap_or_default()),
                 b'O' => Got::Opened(launch(arg, "")),
                 b'W' => Got::Opened(open_with(arg)),
+                b'J' => {
+                    let mut p = arg.split('\t').map(String::from);
+                    let (path, code, exe) = (p.next().unwrap_or_default(), p.next(), p.next().unwrap_or_default());
+                    let v = jump::list(&path, &Id { aumid: code.filter(|c| !c.is_empty()), exe });
+                    Got::Jump(path, v)
+                }
+                b'D' => Got::Opened(act(arg).unwrap_or(false)),
+                k @ (b'A' | b'Q') => {
+                    let p = arg.to_string();
+                    waits.push(std::thread::spawn(move || {
+                        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+                        if k == b'A' { jump::admin(&p) } else { jump::about(&p) }
+                    }));
+                    Got::Opened(true)
+                }
                 b'F' => Got::Folder(folder(arg).ok()),
                 k => Got::Icon(arg.into(), name(arg), icon(arg, head[1..].parse().unwrap_or(48), if k == b'T' { SIIGBF_RESIZETOFIT } else { SIIGBF_ICONONLY }).ok()),
             }
         };
         if write_got(&mut out, &g).is_err() { break; }
     }
+    for w in waits { let _ = w.join(); }
+}
+
+/// Đường dẫn, file chạy, rồi việc cần làm viết bằng số hệ 16.
+unsafe fn act(arg: &str) -> Option<bool> {
+    let mut p = arg.split('\t');
+    let (path, exe, hex) = (p.next()?, p.next()?, p.next()?);
+    let b: Vec<u8> = hex.as_bytes().chunks_exact(2).map(|c| u8::from_str_radix(std::str::from_utf8(c).ok()?, 16).ok()).collect::<Option<_>>()?;
+    Some(jump::run(jump::read(&mut &b[..])?.first()?, path, exe))
 }
 
 /// Hộp chọn thư mục của Windows.
@@ -164,7 +205,7 @@ unsafe fn folder(from: &str) -> Result<String> {
     Ok(take(d.GetResult()?.GetDisplayName(SIGDN_FILESYSPATH)?))
 }
 
-unsafe fn take(p: PWSTR) -> String {
+pub unsafe fn take(p: PWSTR) -> String {
     let s = p.to_string().unwrap_or_default();
     CoTaskMemFree(Some(p.0.cast()));
     s
@@ -249,7 +290,7 @@ unsafe fn taskbar_order() -> Vec<u8> {
     v
 }
 
-unsafe fn pin(path: &str) -> Option<Pin> {
+pub unsafe fn pin(path: &str) -> Option<Pin> {
     let item: IShellItem = SHCreateItemFromParsingName(&HSTRING::from(path), None).ok()?;
     let name = take(item.GetDisplayName(SIGDN_NORMALDISPLAY).ok()?);
     let name = name.strip_suffix(".lnk").or(name.strip_suffix(".exe")).unwrap_or(&name).to_string();
@@ -273,10 +314,10 @@ unsafe fn pin(path: &str) -> Option<Pin> {
 
 const EXPLORER: &str = "Microsoft.Windows.Explorer";
 
-fn explorer() -> String { format!("{}\\explorer.exe", std::env::var("WINDIR").unwrap_or("C:\\Windows".into())).to_lowercase() }
+pub fn explorer() -> String { format!("{}\\explorer.exe", std::env::var("WINDIR").unwrap_or("C:\\Windows".into())).to_lowercase() }
 
 /// Mọi thứ có trong menu Start.
-unsafe fn installed() -> Result<Vec<Pin>> {
+pub unsafe fn installed() -> Result<Vec<Pin>> {
     let folder: IShellItem = SHCreateItemFromParsingName(windows::core::w!("shell:AppsFolder"), None)?;
     let list: IEnumShellItems = folder.BindToHandler(None, &BHID_EnumItems)?;
     let mut v = Vec::new();
@@ -306,7 +347,7 @@ fn quoted(files: &[&str]) -> String {
 }
 
 /// `arg`: đường dẫn ứng dụng, file chạy, rồi các file cần mở, cách nhau bằng dấu tab.
-unsafe fn open_with(arg: &str) -> bool {
+pub unsafe fn open_with(arg: &str) -> bool {
     let mut p = arg.split('\t');
     let (path, exe) = (p.next().unwrap_or(""), p.next().unwrap_or(""));
     let files: Vec<&str> = p.collect();
@@ -324,7 +365,7 @@ unsafe fn open_with(arg: &str) -> bool {
 }
 
 /// File chạy của một ứng dụng trong menu Start.
-unsafe fn target(path: &str) -> Option<String> {
+pub unsafe fn target(path: &str) -> Option<String> {
     let item: IShellItem2 = SHCreateItemFromParsingName(&HSTRING::from(path), None).ok()?;
     item.GetString(&PKEY_Link_TargetParsingPath).ok().map(|s| take(s)).filter(|s| !s.is_empty())
 }
@@ -355,7 +396,7 @@ unsafe fn activate(id: &str, files: &[&str]) -> Result<()> {
     Err(E_FAIL.into())
 }
 
-fn launch(path: &str, with: &str) -> bool {
+pub fn launch(path: &str, with: &str) -> bool {
     let (p, a) = (HSTRING::from(path), HSTRING::from(with));
     let mut i = SHELLEXECUTEINFOW {
         cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,

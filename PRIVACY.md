@@ -25,6 +25,7 @@ Third-party services handle what you send them under their own privacy policies.
 - **The chat list in Messenger and Zalo**, when you pick someone to send to. Names are not saved.
 - **The screen area behind the glass**, to bend it. The picture is only used for drawing and is not saved.
 - **The keyboard**, in two narrow cases: Windows + Space, to switch input languages (can be turned off), and while a message is being sent, to count whether you typed something. It never records which keys you press.
+- **The recent files and shortcuts Windows keeps for an app**, when you right-click that app, to list them in its menu as the Windows taskbar does. Names stay in memory only. Turning off recent files in Windows Settings empties the recent files here too.
 - **Song title and cover, volume, battery, Wi-Fi networks, Bluetooth devices, open windows and installed apps**, to show and control them. A Wi-Fi password you type is handed to Windows and not kept by the program.
 
 ### What it stores
@@ -63,6 +64,7 @@ Dịch vụ bên thứ ba xử lý những gì bạn gửi cho họ theo chính 
 - **Danh sách trò chuyện trong Messenger và Zalo**, khi bạn chọn người để gửi. Không lưu tên.
 - **Phần màn hình phía sau mặt kính**, để bẻ cong. Hình chỉ dùng để vẽ, không lưu.
 - **Bàn phím**, trong ba việc hẹp: phím Windows bấm một mình để mở bảng ứng dụng (tắt được; chỉ nhớ trong lúc giữ phím đó có bấm thêm gì không), Windows + phím cách để đổi ngôn ngữ gõ (tắt được), và lúc đang gửi tin thì đếm xem bạn có gõ phím không. Không bao giờ ghi lại phím nào được nhấn.
+- **File mở gần đây và lối tắt mà Windows nhớ cho một ứng dụng**, khi bạn bấm chuột phải vào ứng dụng đó, để liệt kê trong menu như taskbar Windows. Tên chỉ nằm trong bộ nhớ. Tắt phần file gần đây trong Cài đặt Windows thì ở đây cũng trống.
 - **Tên bài hát và ảnh bìa, âm lượng, pin, mạng Wi-Fi, thiết bị Bluetooth, cửa sổ đang mở, ứng dụng đã cài**, để hiện và điều khiển. Mật khẩu Wi-Fi bạn gõ được giao cho Windows, chương trình không giữ lại.
 
 ### Lưu gì

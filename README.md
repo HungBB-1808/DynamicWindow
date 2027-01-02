@@ -67,7 +67,8 @@ Bật sẵn, thay cho taskbar của Windows. Trong cài đặt có thể chọn 
 - **Mũi tên lên**: các phần mềm đang chạy ngầm như UniKey, giống khay biểu tượng ẩn của Windows. Bảng chỉ có biểu tượng, rê chuột vào mới hiện tên. Biểu tượng đổi theo phần mềm (V hoặc E). Bấm, bấm đúp, bấm chuột phải đều được chuyển tới đúng phần mềm đó.
 - Nút chuông mở **bảng thông báo** riêng: các thông báo đang có, bấm để mở, xoá từng cái hoặc xoá hết, kèm lịch tháng. Chấm đỏ là có thông báo chưa xem.
 - Chiếu hình, chụp hình và Cài đặt vẫn mở phần có sẵn của Windows.
-- Bấm chuột phải vào chỗ trống: tạm hiện taskbar Windows.
+- **Bấm chuột phải vào ứng dụng**, trên thanh hoặc trong bảng ứng dụng, có đủ lựa chọn như Windows: mục riêng của ứng dụng (cửa sổ ẩn danh của Edge, ISE của PowerShell...), file mở gần đây, **chạy bằng quyền quản trị**, mở vị trí file, thuộc tính, gỡ cài đặt, ghim, đóng. Ứng dụng bị treo thì có thêm mục buộc dừng; giữ Shift lúc bấm thì mục này luôn hiện. Ctrl + Shift + bấm cũng chạy bằng quyền quản trị.
+- **Bấm chuột phải vào nút tìm kiếm:** Quản lý tác vụ, Cài đặt Windows, Terminal, Quản lý thiết bị... như khi bấm chuột phải vào nút Start. Bấm vào chỗ trống thì có mục tắt máy và tạm hiện taskbar Windows.
 - **Cửa sổ chảy ra từ biểu tượng** khi mở ứng dụng và chảy ngược về đó khi thu nhỏ, uốn thành phễu như trên macOS. Bấm giữa chừng thì nó quay ngược lại từ chỗ đang đứng. Alt+Tab chỉ là chuyển cửa sổ nên hiện ngay, không hiệu ứng. Tắt được trong cài đặt. Hiệu ứng dùng vài hàm của Windows không có trong tài liệu; bản Windows nào không có thì trở về hiệu ứng mặc định. Cửa sổ luôn nằm trên cùng thì hiện như thường.
 
 Taskbar được trả lại khi thoát hoặc tắt thanh. Một tiến trình canh gác nhỏ trả lại taskbar nếu chương trình bị tắt ngang.

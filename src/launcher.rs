@@ -32,7 +32,7 @@ const LOW: f32 = 188.0;
 const PLUG: R = R { x: W - PAD - 44.0, y: PAD, w: 44.0, h: 44.0 };
 
 #[derive(PartialEq)]
-pub enum Ev { Char(char), Key(u16), Move(i32, i32), Click(i32, i32), Wheel(i32), Close }
+pub enum Ev { Char(char), Key(u16), Move(i32, i32), Click(i32, i32), Right(i32, i32), Wheel(i32), Close }
 
 thread_local!(static EVENTS: RefCell<VecDeque<Ev>> = const { RefCell::new(VecDeque::new()) });
 
@@ -46,6 +46,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_KEYDOWN => push(Ev::Key(wp.0 as u16)),
         WM_MOUSEMOVE => push(Ev::Move(x, y)),
         WM_LBUTTONUP => push(Ev::Click(x, y)),
+        WM_RBUTTONUP => push(Ev::Right(x, y)),
         WM_MOUSEWHEEL => push(Ev::Wheel((wp.0 >> 16) as i16 as i32)),
         WM_ACTIVATE if wp.0 & 0xffff == 0 => push(Ev::Close),
         WM_CLOSE => push(Ev::Close),
@@ -54,7 +55,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
     LRESULT(0)
 }
 
-pub enum Action { Open(String), Power(Do), Close }
+pub enum Action { Open(String), Power(Do), Close,
+    /// Hỏi ứng dụng này làm được gì, và chạy nó bằng quyền quản trị.
+    Menu(Pin), Admin(Pin) }
 
 struct App { pin: Pin, key: String, used: u32 }
 
@@ -159,7 +162,12 @@ impl Launcher {
         (i < self.shown.len()).then_some(i)
     }
 
+    /// Lấy lại bàn phím sau khi menu đóng.
+    pub fn front(&self) { unsafe { let _ = SetForegroundWindow(self.hwnd); let _ = SetFocus(Some(self.hwnd)); } }
+
     fn go(&self) -> Option<Action> {
+        // Ctrl + Shift + Enter hoặc bấm chuột, như trong menu Start.
+        if let Some(i) = self.shown.get(self.pick).filter(|_| !self.power && boss()) { return Some(Action::Admin(self.apps[*i].pin.clone())); }
         if self.power { return self.ways.get(self.way).map(|w| Action::Power(*w)); }
         if let Some(i) = self.shown.get(self.pick) { return Some(Action::Open(self.apps[*i].pin.path.clone())); }
         let q = self.query.trim();
@@ -215,6 +223,10 @@ impl Launcher {
                 if let Some(i) = self.find(x, y) { *if self.power { &mut self.way } else { &mut self.pick } = i; return self.go(); }
                 if !self.power && self.shown.is_empty() && dy > TOP { return self.go(); }
             }
+            Ev::Right(x, y) => if let Some(i) = self.find(x, y).filter(|_| !self.power) {
+                (self.pick, self.dirty) = (i, true);
+                return Some(Action::Menu(self.apps[self.shown[i]].pin.clone()));
+            },
             Ev::Wheel(_) if self.power => {}
             Ev::Wheel(d) => {
                 let last = self.shown.len().div_ceil(COLS).saturating_sub(ROWS);
@@ -343,6 +355,9 @@ impl Drop for Launcher {
         EVENTS.with_borrow_mut(|q| q.clear());
     }
 }
+
+/// Đang giữ Ctrl + Shift: muốn chạy bằng quyền quản trị.
+pub fn boss() -> bool { unsafe { GetAsyncKeyState(VK_CONTROL.0 as i32) < 0 && GetAsyncKeyState(VK_SHIFT.0 as i32) < 0 } }
 
 fn usage(dir: &Path) -> HashMap<String, u32> {
     std::fs::read_to_string(dir.join("usage.txt")).unwrap_or_default().lines()

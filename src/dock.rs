@@ -9,7 +9,9 @@ use crate::keys::Keys;
 use crate::lang::{self, Tongue};
 use crate::launcher::{self, Launcher};
 use crate::log;
+use crate::jump::{self, Deed, What};
 use crate::menu::Item;
+use crate::options::{self, Pick, Target};
 use crate::notes;
 use crate::preview::{self, Preview};
 use crate::shelf;
@@ -52,6 +54,8 @@ const HOVER: Duration = Duration::from_millis(420);
 const PART: Duration = Duration::from_millis(260);
 /// Cầm file dừng trên biểu tượng bao lâu thì đưa cửa sổ của nó lên, để thả thẳng vào trong.
 const LIFT_UP: Duration = Duration::from_millis(900);
+/// Đợi Shell nhiều nhất bấy lâu rồi mở menu với những gì biết chắc.
+const ANSWER: Duration = Duration::from_millis(700);
 pub const WM_WORKER: u32 = WM_APP + 20;
 const WM_BAR: u32 = WM_APP + 21;
 const WM_TURN: u32 = WM_APP + 22;
@@ -61,7 +65,7 @@ const WHITE: [f32; 3] = [1.0; 3];
 const AMBER: [f32; 3] = [1.0, 0.72, 0.25];
 
 #[derive(PartialEq)]
-pub enum Ev { Move(i32, i32), Leave, Down(i32), Up(i32), Middle(i32), Menu(i32), Window(u32, isize), Worker, Turn(bool), Start }
+pub enum Ev { Move(i32, i32), Leave, Down(i32), Up(i32), Middle(i32), Ask(i32), Menu(i32), Window(u32, isize), Worker, Turn(bool), Start }
 
 thread_local!(static EVENTS: RefCell<VecDeque<Ev>> = const { RefCell::new(VecDeque::new()) });
 thread_local!(static HOOK: Cell<u32> = const { Cell::new(u32::MAX) });
@@ -104,6 +108,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_LBUTTONDOWN => { SetCapture(hwnd); push(Ev::Down(x)); }
         WM_LBUTTONUP => { let _ = ReleaseCapture(); push(Ev::Up(x)); }
         WM_MBUTTONUP => push(Ev::Middle(x)),
+        WM_RBUTTONDOWN => push(Ev::Ask(x)),
         WM_RBUTTONUP => push(Ev::Menu(x)),
         WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
         WM_WORKER => push(Ev::Worker),
@@ -178,11 +183,14 @@ fn zoom(d: f32) -> f32 {
 
 pub enum Pic { Wait, Raw(Icon), Ready(Bitmap), None }
 
-pub enum Action { Settings, Peek, Volume(f32), Mute, Bright(u8), Menu(Vec<Item>),
+pub enum Action { Settings, Peek, Volume(f32), Mute, Bright(u8), Menu(Vec<Item>, POINT),
     /// Hỏi muốn gửi các file này cho ai trong Zalo.
     Zalo(Vec<shelf::Item>),
     /// Ứng dụng có tên này không mở được file vừa thả.
     Sorry(String) }
+
+/// Đã hỏi ứng dụng này làm được gì. `open`: chuột đã thả, có trả lời là mở menu, trễ nhất là `by`.
+struct Due { path: String, got: Option<Vec<Deed>>, open: Option<Target>, by: Instant }
 
 pub struct Spot { pub mon: RECT, pub scale: f32 }
 
@@ -196,6 +204,8 @@ pub struct Dock {
     auto: bool,
     reserve: bool,
     shell: Shell,
+    /// Hỏi riêng xem ứng dụng làm được gì: có treo thì cũng không cản việc mở ứng dụng.
+    probe: Shell,
     lister: Lister,
     known: HashMap<isize, Id>,
     slots: Vec<Slot>,
@@ -224,8 +234,9 @@ pub struct Dock {
     /// Thông báo mới nhất người dùng đã xem.
     read_to: i64,
     lit: bool,
-    /// Menu đang mở cho ứng dụng nào, với các cửa sổ lúc đó.
-    asked: Option<(Option<String>, Vec<HWND>)>,
+    /// Menu đang mở cho ứng dụng nào, và menu còn đợi Shell trả lời.
+    asked: Option<Target>,
+    due: Option<Due>,
     pub launcher: Option<Launcher>,
     /// Danh sách ứng dụng của lần mở trước, để lần sau có ngay mà không phải đợi.
     apps: Vec<Pin>,
@@ -299,10 +310,10 @@ impl Dock {
             let at = ((m.left + m.right - size.0) / 2 - m.left, m.bottom - size.1 - m.top);
             let glass = Glass::new(view, RECT { left: at.0, top: at.1, right: at.0 + size.0, bottom: at.1 + size.1 });
             let mut d = Self {
-                view, touch, surface, spot, dir: dir.into(), auto, reserve: false, shell, lister: Lister::start(touch, WM_WORKER), known: HashMap::new(), slots, pics: HashMap::new(),
+                view, touch, surface, spot, dir: dir.into(), auto, reserve: false, shell, probe: Shell::new(touch, WM_WORKER), lister: Lister::start(touch, WM_WORKER), known: HashMap::new(), slots, pics: HashMap::new(),
                 active: GetForegroundWindow(), mouse: None, press: None, hide: Spring::at(1.0), width: Spring::at(200.0), label: Spring::at(0.0), named: 0,
                 full: false, away: false, hide_at: None, refresh_at: None, rest_at: None, placed: Cell::new((0, 0, 0, 0)), launcher: None, apps: Vec::new(), front: Vec::new(),
-                glass, until: Instant::now(), look_at: Some(Instant::now()), behind: Vec::new(), read_to: notes::now(), lit: false, asked: None,
+                glass, until: Instant::now(), look_at: Some(Instant::now()), behind: Vec::new(), read_to: notes::now(), lit: false, asked: None, due: None,
                 panel: None, peek: None, aim: None, aim_at: None, part_at: None, carry: false, gave: None, radios: Radios::start(touch, WM_WORKER), status: Status::default(), icons, bloom: None, tongue: Default::default(), turned: None, turns: false, start: false, keys: None, shut_at: None, volume: None, bright: None,
                 animating: true, dirty: true, last: Instant::now(), snap: None,
             };
@@ -469,6 +480,10 @@ impl Dock {
             Ev::Middle(x) => if let Some(i) = self.at(self.local(x)) {
                 if self.slots[i].kind == Kind::App { self.unpeek(); self.open(i); }
             },
+            Ev::Ask(x) => {
+                self.unpeek();
+                if let Some(s) = self.at(self.local(x)).map(|i| &self.slots[i]).filter(|s| s.kind == Kind::App) { let (p, id) = (s.path.clone(), s.id.clone()); self.ask_deeds(&p, &id); }
+            }
             Ev::Menu(x) => return self.menu(self.at(self.local(x))),
             Ev::Window(code, h) => self.window_event(code, HWND(h as _)),
             Ev::Turn(back) => self.turn(back),
@@ -484,14 +499,18 @@ impl Dock {
                     (Some(i), _) => i.watch(self.touch, false),
                     _ => {}
                 }
-                let mut sorry = None;
+                let (mut sorry, mut menu) = (None, None);
+                while let Some(g) = self.probe.next() {
+                    mine = false;
+                    if let Got::Jump(p, v) = g { menu = self.jumped(p, v).or(menu); }
+                }
                 while let Some(g) = self.shell.next() {
                     mine = false;
                     if let Got::Opened(ok) = g { sorry = self.gave.take().filter(|_| !ok); }
                     self.got(g);
                 }
                 if !mine && self.shell.idle() { self.rest_at = Some(Instant::now() + Duration::from_secs(3)); }
-                return sorry.map(Action::Sorry);
+                return menu.or(sorry.map(Action::Sorry));
             }
         }
         None
@@ -775,7 +794,7 @@ impl Dock {
                 self.apps = v.clone();
                 if let Some(l) = &mut self.launcher { l.fill(v, &self.dir); }
             },
-            Got::Opened(true) | Got::Folder(_) => {}
+            Got::Opened(true) | Got::Folder(_) | Got::Jump(..) => {}
             Got::Opened(false) => {
                 log::line("Không mở được một ứng dụng từ thanh");
                 for s in &mut self.slots { s.busy = None; }
@@ -855,6 +874,7 @@ impl Dock {
             Kind::Line => return,
             Kind::App => {}
         }
+        if launcher::boss() { let p = s.path.clone(); return self.admin(&p); }
         match s.wins.iter().position(|h| *h == self.active) {
             _ if s.wins.is_empty() => self.open(i),
             // Đang dùng cửa sổ duy nhất: thu nhỏ. Có nhiều cửa sổ: sang cái lâu chưa dùng nhất.
@@ -983,9 +1003,19 @@ impl Dock {
         r
     }
 
-    pub fn launcher_event(&mut self, e: launcher::Ev) {
-        let Some(l) = &mut self.launcher else { return };
+    pub fn launcher_event(&mut self, e: launcher::Ev) -> Option<Action> {
+        let l = self.launcher.as_mut()?;
+        // Menu của nó vừa mở lên trên: bảng vẫn ở lại.
+        if e == launcher::Ev::Close && self.asked.as_ref().is_some_and(|t| t.far) { return None; }
         match l.handle(e) {
+            Some(launcher::Action::Menu(p)) => {
+                let at = unsafe { let mut c = POINT::default(); let _ = GetCursorPos(&mut c); c };
+                let s = self.slots.iter().find(|s| s.kind == Kind::App && (s.path == p.path || s.id.same(&p.id)));
+                let t = Target { pinned: s.is_some_and(|s| s.pinned), wins: s.map_or(Vec::new(), |s| s.wins.clone()), path: Some(p.path), name: p.name, id: p.id, at, far: true, ..Default::default() };
+                self.due = None;
+                return self.want_menu(t);
+            }
+            Some(launcher::Action::Admin(p)) => { self.launcher = None; self.closed(); self.admin(&p.path); }
             Some(launcher::Action::Open(p)) => {
                 self.launcher = None;
                 match self.slots.iter().position(|s| s.path == p) {
@@ -998,6 +1028,7 @@ impl Dock {
             Some(launcher::Action::Close) => { self.launcher = None; self.closed(); }
             None => {}
         }
+        None
     }
 
     /// Bỏ biểu tượng chỉ dùng trong ô tìm kiếm.
@@ -1009,7 +1040,7 @@ impl Dock {
     }
 
     fn maybe_hide(&mut self) {
-        if self.auto && self.shown() && self.mouse.is_none() && self.launcher.is_none() && self.panel.is_none() && self.peek.is_none() && self.asked.is_none() { self.hide_at = Some(Instant::now() + HIDE_AFTER); }
+        if self.auto && self.shown() && self.mouse.is_none() && self.launcher.is_none() && self.panel.is_none() && self.peek.is_none() && self.asked.is_none() && self.due.as_ref().is_none_or(|d| d.open.is_none()) { self.hide_at = Some(Instant::now() + HIDE_AFTER); }
     }
 
     /// Kéo biểu tượng để đổi thứ tự.
@@ -1040,56 +1071,131 @@ impl Dock {
         if let Err(e) = std::fs::write(self.dir.join("dock.txt"), t) { log::line(&format!("Không lưu được thanh ứng dụng: {e}")); }
     }
 
+    /// Hỏi trước xem ứng dụng `i` làm được gì, để lúc thả chuột là có menu ngay.
+    fn ask_deeds(&mut self, path: &str, id: &Id) {
+        self.due = Some(Due { path: path.into(), got: None, open: None, by: Instant::now() });
+        self.probe.ask(Ask::Jump(path.into(), id.clone()));
+    }
+
     fn menu(&mut self, i: Option<usize>) -> Option<Action> {
-        let mut v: Vec<Item> = Vec::new();
-        let app = i.map(|i| &self.slots[i]).filter(|s| s.kind == Kind::App);
-        if let Some(s) = app {
-            for (n, h) in s.wins.iter().take(12).enumerate() {
-                let t = apps::title(*h);
-                v.push((100 + n, if t.chars().count() > 50 { t.chars().take(48).collect::<String>() + "…" } else { t }));
-            }
-            if !s.wins.is_empty() { v.push((0, String::new())); }
-            v.push((1, if s.wins.is_empty() { tr!("Mở", "Open") } else { tr!("Mở thêm cửa sổ", "New window") }.into()));
-            v.push((2, if s.pinned { tr!("Bỏ ghim", "Unpin") } else { tr!("Ghim vào thanh", "Pin to dock") }.into()));
-            if !s.wins.is_empty() { v.push((3, if s.wins.len() > 1 { tr!("Đóng tất cả cửa sổ", "Close all windows") } else { tr!("Đóng cửa sổ", "Close window") }.into())); }
-        } else {
-            v.push((12, tr!("Khoá, ngủ, tắt máy…", "Lock, sleep, shut down…").into()));
-            v.push((10, tr!("Hiện taskbar Windows trong 20 giây", "Show the Windows taskbar for 20 seconds").into()));
-            v.push((11, tr!("Cài đặt…", "Settings…").into()));
+        let at = unsafe { let mut p = POINT::default(); let _ = GetCursorPos(&mut p); p };
+        self.hide_at = None;
+        let Some(s) = i.map(|i| &self.slots[i]).filter(|s| s.kind == Kind::App) else {
+            self.due = None;
+            return self.show_menu(Target { at, far: false, ..Default::default() }, i.is_some_and(|i| self.slots[i].kind == Kind::Search));
+        };
+        self.want_menu(Target { path: Some(s.path.clone()), name: s.name.clone(), id: s.id.clone(), wins: s.wins.clone(), pinned: s.pinned, at, ..Default::default() })
+    }
+
+    /// Mở menu ngay nếu đã biết ứng dụng làm được gì, chưa thì đợi một chút.
+    fn want_menu(&mut self, mut t: Target) -> Option<Action> {
+        let path = t.path.clone()?;
+        if self.due.as_ref().is_none_or(|d| d.path != path) { self.ask_deeds(&path, &t.id); }
+        let d = self.due.as_mut()?;
+        match d.got.take() {
+            Some(v) => { t.deeds = v; self.due = None; self.show_menu(t, false) }
+            None => { (d.open, d.by) = (Some(t), Instant::now() + ANSWER); None }
         }
-        self.asked = Some(app.map_or((None, Vec::new()), |s| (Some(s.path.clone()), s.wins.clone())));
-        (self.launcher, self.panel, self.peek, self.aim_at) = (None, None, None, None);
-        Some(Action::Menu(v))
+    }
+
+    fn jumped(&mut self, path: String, v: Vec<Deed>) -> Option<Action> {
+        let d = self.due.as_mut().filter(|d| d.path == path)?;
+        let Some(mut t) = d.open.take() else { d.got = Some(v); return None };
+        self.due = None;
+        t.deeds = v;
+        self.show_menu(t, false)
+    }
+
+    /// Shell trả lời chậm quá thì mở menu với những gì biết chắc.
+    pub fn late(&mut self) -> Option<Action> {
+        if !self.due.as_ref().is_some_and(|d| d.open.is_some() && Instant::now() >= d.by) { return None; }
+        log::line("Windows trả lời chậm khi hỏi một ứng dụng làm được gì");
+        self.probe.kill();
+        let mut t = self.due.take()?.open?;
+        t.deeds = jump::basic(t.path.as_deref().unwrap_or(""), &t.id.exe);
+        self.show_menu(t, false)
+    }
+
+    fn show_menu(&mut self, t: Target, tools: bool) -> Option<Action> {
+        // Trong lúc đợi, bảng ứng dụng có thể đã đóng.
+        if t.far && self.launcher.is_none() { return None; }
+        let m = self.spot.mon;
+        let v = if t.path.is_some() { t.menu((m.bottom - m.top) as f32 / self.spot.scale - 24.0) } else { options::general(tools) };
+        if !t.far { self.launcher = None; }
+        (self.panel, self.peek, self.aim_at) = (None, None, None);
+        let at = t.at;
+        self.asked = Some(t);
+        Some(Action::Menu(v, at))
     }
 
     /// Menu vừa đóng lại, với mục được chọn nếu có.
     pub fn chosen(&mut self, pick: Option<usize>) -> Option<Action> {
-        let (path, wins) = self.asked.take()?;
+        let t = self.asked.take()?;
         self.until = Instant::now() + LINGER;
         self.rest_at = Some(Instant::now() + Duration::from_secs(1));
+        let what = pick.and_then(|n| t.picked(n));
+        if t.far {
+            // Bỏ menu, hoặc chỉ ghim, thì quay lại bảng ứng dụng; bấm ra ngoài hay đã chọn việc thì bảng cũng đóng.
+            let ours = unsafe { let mut p = 0; GetWindowThreadProcessId(GetForegroundWindow(), Some(&mut p)); p == std::process::id() };
+            let stay = ours && matches!(what, None | Some(Pick::Own(options::PIN)));
+            match &self.launcher { Some(l) if stay => l.front(), _ => { self.launcher = None; self.closed(); } }
+        }
+        let path = t.path.clone().unwrap_or_default();
         // Trong lúc menu mở, các biểu tượng có thể đã đổi chỗ.
-        let app = path.and_then(|p| self.slots.iter().position(|s| s.kind == Kind::App && s.path == p));
-        match (pick.unwrap_or(0), app) {
-            (10, _) => return Some(Action::Peek),
-            (11, _) => { self.maybe_hide(); return Some(Action::Settings); }
-            (12, _) => { self.search(true); return None; }
-            (1, Some(i)) => self.open(i),
-            (2, Some(i)) => {
-                self.slots[i].pinned ^= true;
-                // Ghim mới thì đứng cuối nhóm đã ghim, bỏ ghim thì về đầu nhóm đang mở.
-                let s = self.slots.remove(i);
-                let at = 1 + self.slots.iter().filter(|s| s.kind == Kind::App && s.pinned).count();
-                self.slots.insert(at, s);
-                self.save();
-                self.place();
-                self.wake();
-            }
-            (3, Some(_)) => for h in wins { unsafe { let _ = PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0)); } },
-            (n @ 100.., _) => if let Some(h) = wins.get(n - 100) { focus(*h); },
-            _ => {}
+        let slot = self.slots.iter().position(|s| s.kind == Kind::App && (s.path == path || t.far && s.id.same(&t.id)));
+        match what {
+            Some(Pick::Own(n)) => match n {
+                options::PEEK => return Some(Action::Peek),
+                options::SETTINGS => { self.maybe_hide(); return Some(Action::Settings); }
+                options::POWER => { self.search(true); return None; }
+                // Ứng dụng có cách riêng để mở cửa sổ mới thì dùng cách đó: nhiều ứng dụng mở lại chỉ hiện cửa sổ cũ.
+                options::OPEN => match (t.has(What::New).filter(|_| !t.wins.is_empty()), slot) {
+                    (Some(d), _) => self.shell.ask(Ask::Do(path, t.id.exe.clone(), d.clone())),
+                    (None, Some(i)) => self.open(i),
+                    (None, None) => self.start(&path),
+                },
+                options::PIN => self.pin(slot, &t),
+                options::ADMIN => self.admin(&path),
+                options::PLACE | options::STORE => if let Some(d) = t.has(if n == options::PLACE { What::Place } else { What::Store }) { self.shell.ask(Ask::Do(path, t.id.exe.clone(), d.clone())); },
+                options::ABOUT => self.shell.ask(Ask::About(path)),
+                options::REMOVE => self.shell.ask(Ask::Open("ms-settings:appsfeatures".into())),
+                options::CLOSE => for h in &t.wins { unsafe {
+                    // Cửa sổ chạy bằng quyền quản trị không nghe lời đóng từ ngoài: đưa nó lên để người dùng tự đóng.
+                    if PostMessageW(Some(*h), WM_CLOSE, WPARAM(0), LPARAM(0)).is_err() { focus(*h); }
+                } },
+                options::QUIT => if !t.kill() { log::line("Không buộc dừng được một ứng dụng"); },
+                _ => {}
+            },
+            Some(Pick::Window(h)) => focus(h),
+            Some(Pick::Deed(d)) => self.shell.ask(Ask::Do(path, t.id.exe.clone(), d.clone())),
+            Some(Pick::Tool(p)) => match p.strip_prefix('*') { Some(p) => self.shell.ask(Ask::Admin(p.into())), None => self.shell.ask(Ask::Open(p.into())) },
+            None => {}
         }
         self.maybe_hide();
         None
+    }
+
+    fn admin(&mut self, path: &str) {
+        launcher::count(&self.dir, path);
+        self.shell.ask(Ask::Admin(path.into()));
+    }
+
+    /// Ghim hoặc bỏ ghim. Ghim mới thì đứng cuối nhóm đã ghim, bỏ ghim thì về đầu nhóm đang mở.
+    fn pin(&mut self, slot: Option<usize>, t: &Target) {
+        let s = match slot {
+            Some(i) => { let mut s = self.slots.remove(i); s.pinned ^= true; s }
+            None => {
+                let mut s = Slot::new(Kind::App, &t.name, 0.0);
+                (s.path, s.id, s.pinned) = (t.path.clone().unwrap_or_default(), t.id.clone(), true);
+                self.want(&s.path);
+                s
+            }
+        };
+        let at = 1 + self.slots.iter().filter(|s| s.kind == Kind::App && s.pinned).count();
+        self.slots.insert(at, s);
+        self.save();
+        self.place();
+        self.wake();
     }
 
     /// Trả về true khi nên dọn bộ nhớ đồ hoạ.
@@ -1113,13 +1219,14 @@ impl Dock {
             self.rest_at = None;
             if self.launcher.is_none() && self.panel.is_none() && self.peek.is_none() {
                 if self.shell.idle() { self.shell.rest(); }
+                if self.probe.idle() { self.probe.rest(); }
                 return true;
             }
         }
         false
     }
 
-    pub fn deadline(&self) -> Option<Instant> { self.refresh_at.into_iter().chain(self.look_at).chain(self.hide_at).chain(self.rest_at).chain(self.shut_at).chain(self.aim_at).chain(self.part_at).chain(self.panel.as_ref().and_then(|p| p.deadline())).min() }
+    pub fn deadline(&self) -> Option<Instant> { self.refresh_at.into_iter().chain(self.look_at).chain(self.hide_at).chain(self.rest_at).chain(self.shut_at).chain(self.aim_at).chain(self.part_at).chain(self.due.as_ref().filter(|d| d.open.is_some()).map(|d| d.by)).chain(self.panel.as_ref().and_then(|p| p.deadline())).min() }
 
     pub fn waitable(&self) -> Option<HANDLE> { (self.animating || self.dirty).then_some(self.surface.waitable) }
 

@@ -28,7 +28,9 @@ mod log;
 mod logo;
 mod mail;
 mod media;
+mod jump;
 mod menu;
+mod options;
 mod notes;
 mod origin;
 mod own;
@@ -786,7 +788,7 @@ impl App {
             Ev::Menu => {
                 let mut v = vec![(1, tr!("Cài đặt…", "Settings…").into()), (0, String::new()), (9, tr!("Thoát", "Quit").into())];
                 if let Some(n) = &self.fresh { v.insert(0, (2, trf!("Tải bản {}…", "Get version {}…", n))); }
-                self.show_menu(v, false);
+                self.show_menu(v, None);
             }
             Ev::Clock => {
                 self.refresh();
@@ -957,7 +959,7 @@ impl App {
                 self.tell_dock();
             },
             Some(dock::Action::Settings) => self.open_settings(),
-            Some(dock::Action::Menu(v)) => self.show_menu(v, true),
+            Some(dock::Action::Menu(v, at)) => self.show_menu(v, Some(at)),
             Some(dock::Action::Zalo(v)) => self.give_zalo(v),
             Some(dock::Action::Sorry(name)) => self.say(ui::WARN, &trf!("{} không mở được file này", "{} can't open this file", name), true, 3.0),
             Some(dock::Action::Peek) => {
@@ -971,12 +973,14 @@ impl App {
 
     fn tint(&self) -> f32 { if self.transparency { 0.58 } else { 0.94 } }
 
-    fn show_menu(&mut self, items: Vec<menu::Item>, bar: bool) {
-        self.close_menu(None);
-        let mut p = POINT::default();
+    /// `at`: menu của thanh, mở ở chỗ đã bấm; không có thì là menu của đảo, mở ở chỗ con trỏ.
+    fn show_menu(&mut self, items: Vec<menu::Item>, at: Option<POINT>) {
+        // Thanh vừa ghi nhớ mình hỏi menu nào, nên menu cũ của nó chỉ việc biến mất.
+        if at.is_some() { self.menu = None; } else { self.close_menu(None); }
+        let (bar, mut p) = (at.is_some(), at.unwrap_or_default());
         let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
         // Biểu tượng khay có thể nằm ở màn hình khác; ở đó không chụp được nền nên dùng kính mờ.
-        let mon = unsafe { let _ = GetCursorPos(&mut p); let m = MonitorFromPoint(p, MONITOR_DEFAULTTONEAREST); let _ = GetMonitorInfoW(m, &mut mi); m };
+        let mon = unsafe { if !bar { let _ = GetCursorPos(&mut p); } let m = MonitorFromPoint(p, MONITOR_DEFAULTTONEAREST); let _ = GetMonitorInfoW(m, &mut mi); m };
         match menu::Menu::open(&self.gpu, p, mi.rcMonitor, self.screen.scale, items, mon == self.screen.mon) {
             Ok(m) => self.menu = Some((m, bar)),
             Err(e) => { log::line(&format!("Không mở được menu: {e}")); self.menu_done(bar, None); }
@@ -1109,6 +1113,8 @@ impl App {
             if let Some(t) = &mut self.taskbar { t.start(); }
             self.check_fullscreen();
         }
+        let late = self.dock.as_mut().and_then(|d| d.late());
+        self.dock_action(late);
         // Trả bộ nhớ đồ hoạ sau khi Windows đã thật sự bỏ cửa sổ tìm kiếm.
         if self.dock.as_mut().is_some_and(|d| d.tick()) { self.gpu.trim(); }
     }
@@ -1427,9 +1433,8 @@ fn run(debug: Option<PathBuf>, dir: PathBuf) -> Result<()> {
             while let Some(e) = settings::next_event() { app.settings_event(e)?; }
             while let Some(e) = dock::next_event() { app.dock_event(e); }
             while let Some(e) = launcher::next_event() {
-                if let Some(d) = &mut app.dock {
-                    d.launcher_event(e);
-                }
+                let a = app.dock.as_mut().and_then(|d| d.launcher_event(e));
+                app.dock_action(a);
             }
             while let Some(e) = quick::next_event() { let a = app.dock.as_mut().and_then(|d| d.panel_event(e)); app.dock_action(a); }
             while let Some(e) = preview::next_event() { if let Some(d) = &mut app.dock { d.peek_event(e); } }
